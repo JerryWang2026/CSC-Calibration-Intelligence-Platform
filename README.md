@@ -17,3 +17,4 @@ bash scripts/db.sh status
 ## 设计文档
 
 - [Phase 1 数据模型与试点范围](docs/phase-1-data-model.md)
+- [Phase 1 草案逻辑模型与样本清单](docs/phase-1-logical-model-draft.md)
