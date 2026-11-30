@@ -1,0 +1,140 @@
+"""Shared helpers for collectors: env, DB connection, ingestion runs, versions, assets, APEX export."""
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOGIN_URL = "https://apex.natinst.com/apexp/f?p=NIAPEXMENU:101"
+PLACEHOLDERS = {"", "n/a", "na", "none", "null", "-"}
+
+
+def load_env() -> None:
+    p = ROOT / ".env"
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+    os.environ.setdefault("PGHOST", "127.0.0.1")
+    os.environ.setdefault("PGPORT", "55432")
+    os.environ.setdefault("PGDATABASE", "csc_calibration")
+    os.environ.setdefault("PGUSER", "csc_admin")
+
+
+def clean(v) -> str:
+    s = "" if v is None else str(v).strip()
+    return "" if s.lower() in PLACEHOLDERS else s
+
+
+def sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def onedrive_root() -> Path:
+    for k in ("OneDriveCommercial", "OneDrive"):
+        if os.environ.get(k):
+            return Path(os.environ[k])
+    raise RuntimeError("OneDrive folder not found (set OneDriveCommercial)")
+
+
+def apex_csv(page_url: str, ids_page: str = "") -> str:
+    """Log in to APEX (read-only) and return the page's CSV export."""
+    user, pwd = os.environ.get("APEX_USER"), os.environ.get("APEX_PASS")
+    if not user or not pwd:
+        raise RuntimeError("APEX_USER / APEX_PASS not set")
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, channel="msedge")
+        try:
+            ctx = browser.new_context()
+            ctx.set_default_timeout(180000)
+            page = ctx.new_page()
+            page.goto(LOGIN_URL, wait_until="domcontentloaded")
+            page.get_by_placeholder("username").fill(user)
+            page.get_by_placeholder("password").fill(pwd)
+            page.get_by_role("button", name="Login").click()
+            page.wait_for_load_state("networkidle")
+            if page.locator("#P101_PASSWORD").count() > 0:
+                raise RuntimeError("APEX login failed")
+            session = page.url.split("f?p=")[-1].split(":")[2] if "f?p=" in page.url else ""
+            page.goto(f"{page_url}:{session}" if session else page_url, wait_until="domcontentloaded")
+            page.wait_for_load_state("networkidle")
+            ids = {n: page.locator(f"input[name='{n}']").first.get_attribute("value")
+                   for n in ("p_flow_id", "p_flow_step_id", "p_instance")}
+            return page.evaluate(
+                """async ({f, s, i}) => (await fetch(`/apexp/wwv_flow.show?p_flow_id=${f}&p_flow_step_id=${s}&p_instance=${i}&p_request=CSV`, {credentials: 'include'})).text()""",
+                {"f": ids["p_flow_id"], "s": ids["p_flow_step_id"], "i": ids["p_instance"]},
+            )
+        finally:
+            browser.close()
+
+
+class Run:
+    """One ingestion run: source row, run row, per-record version/asset helpers, error log."""
+
+    def __init__(self, conn, code: str, kind: str, description: str, params: dict):
+        self.conn, self.now = conn, datetime.now(timezone.utc)
+        self.stats = {"records": 0, "new_versions": 0, "unchanged": 0, "errors": 0}
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO data_source(code,kind,description) VALUES(%s,%s,%s) "
+                        "ON CONFLICT (code) DO UPDATE SET code=EXCLUDED.code RETURNING id", (code, kind, description))
+            self.ds = cur.fetchone()[0]
+            cur.execute("INSERT INTO ingestion_run(data_source_id,parameters,started_at,status) VALUES(%s,%s,%s,'running') RETURNING id",
+                        (self.ds, json.dumps(params), self.now))
+            self.run = cur.fetchone()[0]
+        conn.commit()
+
+    def version(self, cur, locator: str, content: dict):
+        """Return new source_record_version id, or None when identical content was already stored."""
+        cur.execute("INSERT INTO raw_source_record(data_source_id,source_locator) VALUES(%s,%s) "
+                    "ON CONFLICT (data_source_id,source_locator) DO UPDATE SET source_locator=EXCLUDED.source_locator RETURNING id",
+                    (self.ds, locator))
+        raw = cur.fetchone()[0]
+        cur.execute("INSERT INTO source_record_version(raw_source_record_id,ingestion_run_id,content,content_sha256,observed_at) "
+                    "VALUES(%s,%s,%s,%s,%s) ON CONFLICT (raw_source_record_id,content_sha256) DO NOTHING RETURNING id",
+                    (raw, self.run, json.dumps(content, ensure_ascii=False, default=str), sha(content), self.now))
+        row = cur.fetchone()
+        self.stats["new_versions" if row else "unchanged"] += 1
+        return row[0] if row else None
+
+    @staticmethod
+    def asset(cur, id_type: str, id_value: str, namespace: str, profile_table: str, attrs: dict, ver):
+        """Find the asset by identifier or create it (with profile); returns asset id."""
+        cur.execute("SELECT asset_id FROM asset_identifier WHERE id_type=%s AND id_value=%s AND namespace=%s LIMIT 1",
+                    (id_type, id_value, namespace))
+        if (r := cur.fetchone()):
+            asset = r[0]
+        else:
+            cur.execute("INSERT INTO asset DEFAULT VALUES RETURNING id")
+            asset = cur.fetchone()[0]
+            cur.execute("INSERT INTO asset_identifier(asset_id,id_type,id_value,namespace,source_record_version_id) VALUES(%s,%s,%s,%s,%s)",
+                        (asset, id_type, id_value, namespace, ver))
+        cur.execute(f"INSERT INTO {profile_table}(asset_id,attributes) VALUES(%s,%s) "
+                    f"ON CONFLICT (asset_id) DO UPDATE SET attributes={profile_table}.attributes || EXCLUDED.attributes",
+                    (asset, json.dumps(attrs, ensure_ascii=False, default=str)))
+        return asset
+
+    @staticmethod
+    def add_identifier(cur, asset: int, id_type: str, id_value: str, namespace: str, ver):
+        cur.execute("SELECT 1 FROM asset_identifier WHERE asset_id=%s AND id_type=%s AND id_value=%s AND namespace=%s",
+                    (asset, id_type, id_value, namespace))
+        if not cur.fetchone():
+            cur.execute("INSERT INTO asset_identifier(asset_id,id_type,id_value,namespace,source_record_version_id) VALUES(%s,%s,%s,%s,%s)",
+                        (asset, id_type, id_value, namespace, ver))
+
+    def error(self, exc: Exception, location: str):
+        self.stats["errors"] += 1
+        with self.conn.cursor() as cur:
+            cur.execute("INSERT INTO ingestion_error(ingestion_run_id,error_type,message,location) VALUES(%s,%s,%s,%s)",
+                        (self.run, type(exc).__name__, str(exc), location))
+        self.conn.commit()
+
+    def finish(self) -> dict:
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE ingestion_run SET finished_at=now(), status=%s WHERE id=%s",
+                        ("completed_with_errors" if self.stats["errors"] else "completed", self.run))
+        self.conn.commit()
+        return {**self.stats, "run_id": self.run}
