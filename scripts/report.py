@@ -7,6 +7,7 @@ Default rules (placeholder until the rule engine exists; window is NOT yet confi
 """
 import argparse
 import html
+import json
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -63,13 +64,13 @@ def to_day(v):
         return None
 
 
-def classify(c: dict, today: date, window: int):
-    """Returns (task key or None, due, send date, days text)."""
+def classify(c: dict, today: date, window: int, domestic_days: int = 15):
+    """Returns (task key or None, due, send date, oversea). Domestic devices warn at domestic_days, overseas at window."""
     due, sent = to_day(c.get("Due")), to_day(c.get("Send Date"))
     oversea = bool(L.clean(c.get("Oversea Vendor")))
     if sent is None and due is not None and due < today:
         key = "sendNow"
-    elif sent is None and due is not None and (due - today).days <= window:
+    elif sent is None and due is not None and (due - today).days <= (window if oversea else domestic_days):
         key = "bookOs" if oversea else "book"
     elif sent is not None and due is not None and due < today:
         key = "chase"
@@ -80,7 +81,7 @@ def classify(c: dict, today: date, window: int):
     return key, due, sent, oversea
 
 
-def build(conn, window: int):
+def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
     now = datetime.now(timezone.utc)
     today = date.today()
     cust = []
@@ -94,7 +95,10 @@ def build(conn, window: int):
         # only items that need action: overdue or due within the window (plus undeterminable ones)
         cust = [r for r in cust if r["due"] is None or r["due"] <= now + timedelta(days=window)]
         cur.execute(INTERNAL_SQL)
-        internal, summary, quality = [], {k: 0 for k in TASKS} | {"none": 0, "active": 0}, {"active_blank": [], "missing_due": []}
+        internal, summary = [], {k: 0 for k in TASKS} | {"none": 0, "active": 0}
+        quality = {"active_blank": [], "missing_due": [], "missing_id": 0, "dup_id": [], "bad_date": [], "sent_no_due": [], "sent_future": []}
+        weeks: dict = {}
+        seen: dict = {}
         for (c,) in cur.fetchall():
             dev = L.clean(c.get("ID"))
             status = L.clean(c.get("Active or Deactive"))
@@ -104,9 +108,24 @@ def build(conn, window: int):
             if status.lower() != "active":
                 continue
             summary["active"] += 1
-            key, due, sent, oversea = classify(c, today, window)
+            if not dev:
+                quality["missing_id"] += 1
+            else:
+                seen[dev] = seen.get(dev, 0) + 1
+            for col in ("Due", "Cal Date", "Send Date"):
+                raw = L.clean(c.get(col))
+                if raw and to_day(raw) is None:
+                    quality["bad_date"].append(f"{dev}:{col}")
+            key, due, sent, oversea = classify(c, today, window, domestic_days)
+            if sent and sent > today:
+                quality["sent_future"].append(dev)
             if due is None:
                 quality["missing_due"].append(dev)
+            elif sent is None and 0 <= (due - today).days <= horizon:
+                wk = due - timedelta(days=due.weekday())
+                w = weeks.setdefault(wk, {"dom": 0, "os": 0, "ids": []})
+                w["os" if oversea else "dom"] += 1
+                w["ids"].append(dev)
             if key is None:
                 summary["none"] += 1
                 continue
@@ -127,6 +146,8 @@ def build(conn, window: int):
                 projection=L.clean(c.get("Projection")), eol=L.clean(c.get("EOL")),
                 comments=L.clean(c.get("Comments")), state=state))
         internal.sort(key=lambda r: (r["level"], r["due"] is None, r["due"] or date.max))
+        quality["dup_id"] = sorted(k for k, n in seen.items() if n > 1)
+        summary["schedule"] = sorted(weeks.items())
         cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
                     "FROM matrix_status WHERE ingestion_run_id = (SELECT max(ingestion_run_id) FROM matrix_status) "
                     "ORDER BY is_down DESC, down_ratio DESC NULLS LAST, downtime_end NULLS LAST, row_number")
@@ -176,7 +197,7 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     wb.save(path)
 
 
-def write_html(path: Path, now, cust, internal, matrix, summary, quality, window):
+def write_html(path: Path, now, cust, internal, matrix, summary, quality, window, domestic=15, horizon=90):
     def table(rows, cols):
         head = "".join(f"<th>{html.escape(h)}</th>" for h, _ in cols)
         body = "".join(
@@ -191,6 +212,12 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
     mdown = [r for r in matrix if r["state"] != "ok"]
+    sched_rows = "".join(
+        f"<tr><td>{wk:%Y-%m-%d}</td><td>{w['dom']}</td><td>{w['os']}</td><td>{html.escape(', '.join(w['ids']))}</td></tr>"
+        for wk, w in summary["schedule"]) or "<tr><td colspan=4>无</td></tr>"
+    share = (f"CSC 校准看板 {now.astimezone():%Y-%m-%d}｜Active {summary['active']}｜立即送检 {summary['sendNow']}｜催办 {summary['chase']}"
+             f"｜临期 {summary['book'] + summary['bookOs']}（国内{domestic}天/海外{window}天）｜在途 {summary['track']}｜Matrix 停机 "
+             f"{sum(r['state'] == 'overdue' for r in matrix)}｜客户任务 {len(cust)}")
     ndown = sum(r["state"] == "overdue" for r in matrix)
     doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
 <style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
@@ -199,13 +226,14 @@ tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{backg
 .kpis{{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}}.kpi{{border:1px solid #ddd;border-radius:6px;padding:8px 16px;min-width:110px}}
 .kpi b{{display:block;font-size:26px}}.kpi.r{{background:#f8cbad}}.kpi.y{{background:#ffe699}}.kpi.b{{background:#dde9f7}}
 input{{padding:6px;width:320px}}</style>
-<h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临近窗口 {window} 天未确认）</p>
-<p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()"></p>
+<h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临期窗口：国内 {domestic} 天 / 海外 {window} 天）</p>
+<p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()">
+<button onclick="csv()">导出 CSV（内部设备待办）</button> <button onclick="copySum()">复制摘要</button> <span id="msg"></span></p>
 <div class="kpis">
 <div class="kpi"><b>{summary['active']}</b>在管设备 (Active)</div>
 <div class="kpi r"><b>{summary['sendNow']}</b>立即送检</div>
 <div class="kpi r"><b>{summary['chase']}</b>催办(超期未返回)</div>
-<div class="kpi y"><b>{summary['book'] + summary['bookOs']}</b>{window} 天内临期(待锁档期)</div>
+<div class="kpi y"><b>{summary['book'] + summary['bookOs']}</b>临期(国内 {domestic} 天 / 海外 {window} 天)</div>
 <div class="kpi b"><b>{summary['track']}</b>在途跟踪</div>
 <div class="kpi"><b>{summary['none']}</b>无需动作</div>
 <div class="kpi r"><b>{ndown}</b>Matrix 停机</div></div>
@@ -213,27 +241,42 @@ input{{padding:6px;width:320px}}</style>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
 <h2>内部设备 · 待办（{len(internal)}）</h2>
 {table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("MAT", "mat"), ("Station", "station"), ("Support cards", "cards"), ("2027省钱", "saving"), ("Projection", "projection"), ("EOL", "eol"), ("备注", "comments")])}
-<p style="color:#666">数据体检：Active 栏为空 {len(quality['active_blank'])} 条（ID {', '.join(quality['active_blank']) or '无'}，未计入）；Active 设备缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）。</p>
+<p style="color:#666">数据体检（Active 设备）：<br>
+· Active 栏为空 {len(quality['active_blank'])} 条（{', '.join(quality['active_blank']) or '无'}，未计入）<br>
+· 缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）<br>
+· 缺设备 ID {quality['missing_id']} 条；重复 ID {len(quality['dup_id'])} 个（{', '.join(quality['dup_id']) or '无'}）<br>
+· 日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）；送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）</p>
+<h2>未来 {horizon} 天送校排期（未送校，按到期周）</h2>
+<table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead><tbody>{sched_rows}</tbody></table>
 <h2>Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
 {table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
 <script>function f(){{const q=document.getElementById('q').value.toLowerCase();
-document.querySelectorAll('tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}}</script></html>"""
+document.querySelectorAll('tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}}
+function csv(){{const t=document.querySelectorAll('table')[1];
+const rows=[...t.querySelectorAll('tr')].filter(r=>r.style.display!=='none').map(r=>[...r.children].map(c=>'"'+c.innerText.replace(/"/g,'""')+'"').join(','));
+const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+rows.join('\\r\\n')],{{type:'text/csv'}}));
+a.download='internal-devices-{now.astimezone():%Y%m%d}.csv';a.click()}}
+function copySum(){{const s={json.dumps(share, ensure_ascii=False)};const m=document.getElementById('msg');
+const ok=()=>m.textContent='已复制';
+if(navigator.clipboard)navigator.clipboard.writeText(s).then(ok,()=>{{prompt('复制摘要',s)}});else prompt('复制摘要',s)}}</script></html>"""
     path.write_text(doc, encoding="utf-8")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=L.ROOT / ".local" / "reports")
-    ap.add_argument("--window-days", type=int, default=30)
+    ap.add_argument("--window-days", type=int, default=30, help="warning window for overseas devices and customer tasks")
+    ap.add_argument("--domestic-days", type=int, default=15)
+    ap.add_argument("--horizon-days", type=int, default=90)
     a = ap.parse_args()
     L.load_env()
     a.out.mkdir(parents=True, exist_ok=True)
     import psycopg
     with psycopg.connect() as conn:
-        now, cust, internal, matrix, summary, quality = build(conn, a.window_days)
+        now, cust, internal, matrix, summary, quality = build(conn, a.window_days, a.domestic_days, a.horizon_days)
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
-    write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days)
+    write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)
     print(f"customer={len(cust)} internal={len(internal)} matrix_down={sum(r['state'] == 'overdue' for r in matrix)} -> {a.out}")
     return 0
 
