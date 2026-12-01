@@ -138,7 +138,7 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
             else:
                 rel = f"剩 {(due - today).days} 天"
             internal.append(dict(
-                level=level, dev=dev, sn=L.clean(c.get("SN")), model=L.clean(c.get("Model")), descr=L.clean(c.get("Description")),
+                level=level, tk=key, dev=dev, sn=L.clean(c.get("SN")), model=L.clean(c.get("Model")), descr=L.clean(c.get("Description")),
                 type=L.clean(c.get("Type")), vendor=L.clean(c.get("Cal Vendor")), oversea=L.clean(c.get("Oversea Vendor")),
                 mat=L.clean(c.get("MAT Status"))[:10], cdate=to_day(c.get("Cal Date")), interval=L.clean(c.get("CI")),
                 due=due, sent=sent, sent_days=(today - sent).days if sent else None, rel=rel, task=label,
@@ -201,7 +201,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     def table(rows, cols):
         head = "".join(f"<th>{html.escape(h)}</th>" for h, _ in cols)
         body = "".join(
-            f"<tr class='{r['state'].replace(' ', '-')}'>" + "".join(f"<td>{html.escape(str(r[k]) if r[k] is not None else '')}</td>" for _, k in cols) + "</tr>"
+            f"<tr class='{r['state'].replace(' ', '-')} t-{r.get('tk', '')}' data-task='{r.get('tk', '')}'>" + "".join(f"<td>{html.escape(str(r[k]) if r[k] is not None else '')}</td>" for _, k in cols) + "</tr>"
             for r in rows)
         return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
@@ -211,7 +211,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     for r in cust:
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
-    mdown = [r for r in matrix if r["state"] != "ok"]
+    mdown = [dict(r, tk="matrix") for r in matrix if r["state"] != "ok"]
     sched_rows = "".join(
         f"<tr><td>{wk:%Y-%m-%d}</td><td>{w['dom']}</td><td>{w['os']}</td><td>{html.escape(', '.join(w['ids']))}</td></tr>"
         for wk, w in summary["schedule"]) or "<tr><td colspan=4>无</td></tr>"
@@ -224,34 +224,49 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
 th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left}}th{{background:#f3f3f3;position:sticky;top:0}}
 tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{background:#dde9f7}}.k{{display:inline-block;margin-right:24px}}
 .kpis{{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}}.kpi{{border:1px solid #ddd;border-radius:6px;padding:8px 16px;min-width:110px}}
-.kpi b{{display:block;font-size:26px}}.kpi.r{{background:#f8cbad}}.kpi.y{{background:#ffe699}}.kpi.b{{background:#dde9f7}}
+.kpi b{{display:block;font-size:26px}}.kpi{{cursor:pointer;border-left:6px solid #bbb;transition:transform .1s}}.kpi:hover{{transform:translateY(-2px);box-shadow:0 2px 6px #0003}}
+.kpi.sendNow,tr.t-sendNow{{background:#f4a6a0}}.kpi.sendNow{{border-left-color:#c0392b}}
+.kpi.chase,tr.t-chase{{background:#f9c89b}}.kpi.chase{{border-left-color:#e67e22}}
+.kpi.due,tr.t-book,tr.t-bookOs{{background:#fff0a8}}.kpi.due{{border-left-color:#d4ac0d}}
+.kpi.track,tr.t-track{{background:#cfe2f7}}.kpi.track{{border-left-color:#2e86de}}
+.kpi.none{{background:#d8f0d8;border-left-color:#27ae60;cursor:default}}
+.kpi.matrix,tr.t-matrix{{background:#e3d2f2}}.kpi.matrix{{border-left-color:#8e44ad}}
+.kpi.all{{border-left-color:#555}}
+h2{{scroll-margin-top:8px}}tr.hl{{outline:2px solid #333}}
 input{{padding:6px;width:320px}}</style>
 <h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临期窗口：国内 {domestic} 天 / 海外 {window} 天）</p>
 <p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()">
 <button onclick="csv()">导出 CSV（内部设备待办）</button> <button onclick="copySum()">复制摘要</button> <span id="msg"></span></p>
 <div class="kpis">
-<div class="kpi"><b>{summary['active']}</b>在管设备 (Active)</div>
-<div class="kpi r"><b>{summary['sendNow']}</b>立即送检</div>
-<div class="kpi r"><b>{summary['chase']}</b>催办(超期未返回)</div>
-<div class="kpi y"><b>{summary['book'] + summary['bookOs']}</b>临期(国内 {domestic} 天 / 海外 {window} 天)</div>
-<div class="kpi b"><b>{summary['track']}</b>在途跟踪</div>
-<div class="kpi"><b>{summary['none']}</b>无需动作</div>
-<div class="kpi r"><b>{ndown}</b>Matrix 停机</div></div>
-<h2>客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h2>
+<div class="kpi all" onclick="go('sec-int','')"><b>{summary['active']}</b>在管设备 (Active)</div>
+<div class="kpi sendNow" onclick="go('sec-int','sendNow')"><b>{summary['sendNow']}</b>立即送检</div>
+<div class="kpi chase" onclick="go('sec-int','chase')"><b>{summary['chase']}</b>催办(超期未返回)</div>
+<div class="kpi due" onclick="go('sec-int','book,bookOs')"><b>{summary['book'] + summary['bookOs']}</b>临期(国内 {domestic} 天 / 海外 {window} 天)</div>
+<div class="kpi track" onclick="go('sec-int','track')"><b>{summary['track']}</b>在途跟踪</div>
+<div class="kpi none"><b>{summary['none']}</b>无需动作</div>
+<div class="kpi matrix" onclick="go('sec-matrix','')"><b>{ndown}</b>Matrix 停机</div>
+<div class="kpi all" onclick="go('sec-cust','')"><b>{len(cust)}</b>客户板卡任务</div>
+<div class="kpi all" onclick="go('sec-sched','')"><b>{len(summary['schedule'])}</b>排期周数</div></div>
+<h2 id="sec-cust">客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h2>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
-<h2>内部设备 · 待办（{len(internal)}）</h2>
+<h2 id="sec-int">内部设备 · 待办（{len(internal)}）</h2>
 {table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("MAT", "mat"), ("Station", "station"), ("Support cards", "cards"), ("2027省钱", "saving"), ("Projection", "projection"), ("EOL", "eol"), ("备注", "comments")])}
 <p style="color:#666">数据体检（Active 设备）：<br>
 · Active 栏为空 {len(quality['active_blank'])} 条（{', '.join(quality['active_blank']) or '无'}，未计入）<br>
 · 缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）<br>
 · 缺设备 ID {quality['missing_id']} 条；重复 ID {len(quality['dup_id'])} 个（{', '.join(quality['dup_id']) or '无'}）<br>
 · 日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）；送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）</p>
-<h2>未来 {horizon} 天送校排期（未送校，按到期周）</h2>
+<h2 id="sec-sched">未来 {horizon} 天送校排期（未送校，按到期周）</h2>
 <table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead><tbody>{sched_rows}</tbody></table>
-<h2>Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
+<h2 id="sec-matrix">Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
 {table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
-<script>function f(){{const q=document.getElementById('q').value.toLowerCase();
-document.querySelectorAll('tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}}
+<script>let tf='';function f(){{const q=document.getElementById('q').value.toLowerCase();
+document.querySelectorAll('tbody tr').forEach(r=>{{const t=r.dataset.task||'';
+const okTask=!tf||!t||t==='matrix'||tf.split(',').includes(t);
+r.style.display=okTask&&r.innerText.toLowerCase().includes(q)?'':'none'}})}}
+function go(id,t){{tf=t;f();const e=document.getElementById(id);e.scrollIntoView({{behavior:'smooth'}});
+e.style.background='#ffffaa';setTimeout(()=>e.style.background='',1500);
+document.getElementById('msg').textContent=t?'已筛选，再次点击「在管设备」可清除':''}}
 function csv(){{const t=document.querySelectorAll('table')[1];
 const rows=[...t.querySelectorAll('tr')].filter(r=>r.style.display!=='none').map(r=>[...r.children].map(c=>'"'+c.innerText.replace(/"/g,'""')+'"').join(','));
 const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+rows.join('\\r\\n')],{{type:'text/csv'}}));
