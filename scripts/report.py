@@ -123,6 +123,8 @@ def build(conn, window: int):
                 type=L.clean(c.get("Type")), vendor=L.clean(c.get("Cal Vendor")), oversea=L.clean(c.get("Oversea Vendor")),
                 mat=L.clean(c.get("MAT Status"))[:10], cdate=to_day(c.get("Cal Date")), interval=L.clean(c.get("CI")),
                 due=due, sent=sent, sent_days=(today - sent).days if sent else None, rel=rel, task=label,
+                station=L.clean(c.get("Station_at")), cards=L.clean(c.get("Support cards")), saving=L.clean(c.get("Saving in 2027?")),
+                projection=L.clean(c.get("Projection")), eol=L.clean(c.get("EOL")),
                 comments=L.clean(c.get("Comments")), state=state))
         internal.sort(key=lambda r: (r["level"], r["due"] is None, r["due"] or date.max))
         cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
@@ -146,10 +148,10 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
                    r["due"].astimezone().replace(tzinfo=None) if r["due"] else None, r["state"]])
     ws2 = wb.create_sheet("Internal devices")
     ws2.append(["Task", "Device ID", "SN", "Model", "Description", "Type", "Cal vendor", "Oversea vendor", "Last cal date", "Interval (mo)",
-                "Due", "Send date", "Days sent", "Relative", "MAT status", "Comments", "State"])
+                "Due", "Send date", "Days sent", "Relative", "MAT status", "Station", "Support cards", "Saving 2027", "Projection", "EOL", "Comments", "State"])
     for r in internal:
         ws2.append([r["task"], r["dev"], r["sn"], r["model"], r["descr"], r["type"], r["vendor"], r["oversea"], r["cdate"], r["interval"],
-                    r["due"], r["sent"], r["sent_days"], r["rel"], r["mat"], r["comments"], r["state"]])
+                    r["due"], r["sent"], r["sent_days"], r["rel"], r["mat"], r["station"], r["cards"], r["saving"], r["projection"], r["eol"], r["comments"], r["state"]])
     red = PatternFill("solid", fgColor="F8CBAD")
     amber = PatternFill("solid", fgColor="FFE699")
     ws3 = wb.create_sheet("Matrix down")
@@ -160,7 +162,7 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     for row in ws3.iter_rows(min_row=2):
         for c in row:
             c.fill = red if row[7].value == "down" else amber
-    for sheet, col in ((ws, 8), (ws2, 17)):
+    for sheet, col in ((ws, 8), (ws2, 22)):
         for c in sheet[1]:
             c.font = Font(bold=True)
         sheet.freeze_panes = "A2"
@@ -210,7 +212,7 @@ input{{padding:6px;width:320px}}</style>
 <h2>客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h2>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
 <h2>内部设备 · 待办（{len(internal)}）</h2>
-{table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("备注", "comments")])}
+{table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("MAT", "mat"), ("Station", "station"), ("Support cards", "cards"), ("2027省钱", "saving"), ("Projection", "projection"), ("EOL", "eol"), ("备注", "comments")])}
 <p style="color:#666">数据体检：Active 栏为空 {len(quality['active_blank'])} 条（ID {', '.join(quality['active_blank']) or '无'}，未计入）；Active 设备缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）。</p>
 <h2>Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
 {table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
