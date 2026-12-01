@@ -32,6 +32,21 @@ def sha(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
+def fingerprint(path: Path) -> str:
+    """Cheap change signal for a file (size + mtime); no file content is read."""
+    st = path.stat()
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def unchanged_since_last_run(conn, code: str, fp: str) -> bool:
+    """True when the latest completed run of this source saw a file with the same fingerprint."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT r.parameters::jsonb->>'fingerprint' FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id "
+                    "WHERE s.code = %s AND r.status LIKE 'completed%%' ORDER BY r.id DESC LIMIT 1", (code,))
+        row = cur.fetchone()
+    return bool(row and row[0] == fp)
+
+
 def onedrive_root() -> Path:
     for k in ("OneDriveCommercial", "OneDrive"):
         if os.environ.get(k):

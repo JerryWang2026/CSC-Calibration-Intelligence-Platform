@@ -32,14 +32,14 @@ def sheet_rows(wb, name):
         yield {h: v for h, v in zip(header, r) if h}, r
 
 
-def ingest(conn, xlsx: Path):
+def ingest(conn, xlsx: Path, fp: str):
     import openpyxl
     # copy first: the workbook is often open in Excel; never touch the original
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / "wb.xlsx"
         shutil.copyfile(xlsx, tmp)
         wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
-        run = L.Run(conn, "standards_list", "excel", "Borrow List & Standards list workbook", {"file": xlsx.name})
+        run = L.Run(conn, "standards_list", "excel", "Borrow List & Standards list workbook", {"file": xlsx.name, "fingerprint": fp})
 
         for row, _ in sheet_rows(wb, "Standards List"):
             dev = L.clean(row.get("ID"))
@@ -89,6 +89,7 @@ def ingest(conn, xlsx: Path):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xlsx", type=Path)
+    ap.add_argument("--force", action="store_true", help="re-read even if the file looks unchanged")
     a = ap.parse_args()
     L.load_env()
     xlsx = a.xlsx or (L.onedrive_root() / REL)
@@ -97,7 +98,11 @@ def main() -> int:
         return 1
     import psycopg
     with psycopg.connect() as conn:
-        print(json.dumps(ingest(conn, xlsx)))
+        fp = L.fingerprint(xlsx)
+        if not a.force and L.unchanged_since_last_run(conn, "standards_list", fp):
+            print(json.dumps({"skipped": "file unchanged since last run"}))
+            return 0
+        print(json.dumps(ingest(conn, xlsx, fp)))
     return 0
 
 

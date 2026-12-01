@@ -41,13 +41,13 @@ def copy_open_file(src: Path, dst: Path):
             raise ctypes.WinError()
 
 
-def ingest(conn, xlsx: Path):
+def ingest(conn, xlsx: Path, fp: str):
     import openpyxl
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / "wb.xlsx"
         copy_open_file(xlsx, tmp)
         wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
-        run = L.Run(conn, "china_matrix", "excel", "China Matrix workbook, Cal Matrix sheet", {"file": xlsx.name})
+        run = L.Run(conn, "china_matrix", "excel", "China Matrix workbook, Cal Matrix sheet", {"file": xlsx.name, "fingerprint": fp})
         down = 0
         for n, r in enumerate(wb["Cal Matrix"].iter_rows(min_row=HEADER_ROW + 1, values_only=True), start=HEADER_ROW + 1):
             bc = L.clean(r[0])
@@ -72,6 +72,7 @@ def ingest(conn, xlsx: Path):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xlsx", type=Path)
+    ap.add_argument("--force", action="store_true", help="re-read even if the file looks unchanged")
     a = ap.parse_args()
     L.load_env()
     xlsx = a.xlsx or (L.onedrive_root() / REL)
@@ -80,7 +81,11 @@ def main() -> int:
         return 1
     import psycopg
     with psycopg.connect() as conn:
-        print(json.dumps(ingest(conn, xlsx)))
+        fp = L.fingerprint(xlsx)
+        if not a.force and L.unchanged_since_last_run(conn, "china_matrix", fp):
+            print(json.dumps({"skipped": "file unchanged since last run"}))
+            return 0
+        print(json.dumps(ingest(conn, xlsx, fp)))
     return 0
 
 
