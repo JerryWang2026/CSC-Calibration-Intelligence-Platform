@@ -35,18 +35,49 @@ ORDER BY o.task_id, o.observed_at DESC, o.id DESC
 """
 
 INTERNAL_SQL = """
-SELECT DISTINCT ON (c.device_asset_id)
-       d.id_value AS device_id,
-       (SELECT string_agg(DISTINCT s.id_value, ',') FROM asset_identifier s WHERE s.asset_id = c.device_asset_id AND s.id_type='sn') AS sn,
-       p.attributes->>'Model' AS model, p.attributes->>'Description' AS descr,
-       COALESCE(p.attributes->>'Status', p.attributes->>'Active or Deactive') AS status,
-       c.calibration_date, c.interval_months, c.calibration_due,
-       COALESCE(p.attributes->>'Station At', p.attributes->>'Station_at') AS station
-FROM internal_cal_record c
-JOIN internal_device_profile p ON p.asset_id = c.device_asset_id
-JOIN asset_identifier d ON d.asset_id = c.device_asset_id AND d.id_type = 'device_id'
-ORDER BY c.device_asset_id, c.calibration_date DESC NULLS LAST, c.id DESC
+WITH latest AS (
+    SELECT max(r.id) AS id FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id
+    WHERE s.code = 'standards_list' AND r.status LIKE 'completed%%'
+      AND EXISTS (SELECT 1 FROM source_record_presence x WHERE x.ingestion_run_id = r.id)
+)
+SELECT v.content
+FROM source_record_presence p
+JOIN latest ON latest.id = p.ingestion_run_id
+JOIN raw_source_record rr ON rr.id = p.raw_source_record_id AND rr.source_locator LIKE 'standards:%%'
+JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_id = rr.id ORDER BY id DESC LIMIT 1) v ON true
 """
+
+TASKS = {  # level, label, row state; criteria follow the existing daily report (日报 rules.json / TASK_DEFS)
+    "sendNow": (0, "立即送检 · 联系 vendor", "overdue"),
+    "chase": (1, "催办 vendor · 超期未返回", "overdue"),
+    "bookOs": (2, "锁定档期 + 报关准备", "due soon"),
+    "book": (3, "锁定档期", "due soon"),
+    "track": (4, "在途跟踪", "track"),
+}
+
+
+def to_day(v):
+    try:
+        return date.fromisoformat(str(v).strip()[:10])
+    except ValueError:
+        return None
+
+
+def classify(c: dict, today: date, window: int):
+    """Returns (task key or None, due, send date, days text)."""
+    due, sent = to_day(c.get("Due")), to_day(c.get("Send Date"))
+    oversea = bool(L.clean(c.get("Oversea Vendor")))
+    if sent is None and due is not None and due < today:
+        key = "sendNow"
+    elif sent is None and due is not None and (due - today).days <= window:
+        key = "bookOs" if oversea else "book"
+    elif sent is not None and due is not None and due < today:
+        key = "chase"
+    elif sent is not None:
+        key = "track"
+    else:
+        key = None
+    return key, due, sent, oversea
 
 
 def build(conn, window: int):
@@ -63,23 +94,44 @@ def build(conn, window: int):
         # only items that need action: overdue or due within the window (plus undeterminable ones)
         cust = [r for r in cust if r["due"] is None or r["due"] <= now + timedelta(days=window)]
         cur.execute(INTERNAL_SQL)
-        internal = []
-        for dev, sn, model, descr, status, cdate, interval, due, station in cur.fetchall():
-            # confirmed: only Active devices owned by Services Lab (matched on 'Station At')
-            if (status or "").strip().lower() != "active" or not (station or "").strip().lower().startswith("services lab"):
+        internal, summary, quality = [], {k: 0 for k in TASKS} | {"none": 0, "active": 0}, {"active_blank": [], "missing_due": []}
+        for (c,) in cur.fetchall():
+            dev = L.clean(c.get("ID"))
+            status = L.clean(c.get("Active or Deactive"))
+            if not status:
+                quality["active_blank"].append(dev)  # status not filled in the sheet: not counted, reported for follow-up
                 continue
-            state = "unknown" if due is None else "overdue" if due < today else "due soon" if due <= today + timedelta(days=window) else "ok"
-            if state == "ok":
+            if status.lower() != "active":
                 continue
-            internal.append(dict(dev=dev, sn=sn, model=model, descr=descr, status=status, cdate=cdate, interval=interval, due=due, state=state))
-        internal.sort(key=lambda r: (r["due"] is None, r["due"]))
+            summary["active"] += 1
+            key, due, sent, oversea = classify(c, today, window)
+            if due is None:
+                quality["missing_due"].append(dev)
+            if key is None:
+                summary["none"] += 1
+                continue
+            summary[key] += 1
+            level, label, state = TASKS[key]
+            if due is None:
+                rel = ""
+            elif due < today:
+                rel = f"逾期 {(today - due).days} 天"
+            else:
+                rel = f"剩 {(due - today).days} 天"
+            internal.append(dict(
+                level=level, dev=dev, sn=L.clean(c.get("SN")), model=L.clean(c.get("Model")), descr=L.clean(c.get("Description")),
+                type=L.clean(c.get("Type")), vendor=L.clean(c.get("Cal Vendor")), oversea=L.clean(c.get("Oversea Vendor")),
+                mat=L.clean(c.get("MAT Status"))[:10], cdate=to_day(c.get("Cal Date")), interval=L.clean(c.get("CI")),
+                due=due, sent=sent, sent_days=(today - sent).days if sent else None, rel=rel, task=label,
+                comments=L.clean(c.get("Comments")), state=state))
+        internal.sort(key=lambda r: (r["level"], r["due"] is None, r["due"] or date.max))
         cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
                     "FROM matrix_status WHERE ingestion_run_id = (SELECT max(ingestion_run_id) FROM matrix_status) "
                     "ORDER BY is_down DESC, down_ratio DESC NULLS LAST, downtime_end NULLS LAST, row_number")
         matrix = [dict(bc=bc, pn=pn, ratio=ratio, start=s, end=e, reason=reason, note=note, info=info,
                        state="overdue" if ratio == 100 else "due soon" if ratio and ratio > 0 else "ok")
                   for bc, pn, ratio, s, e, reason, note, info in cur.fetchall()]
-    return now, cust, internal, matrix
+    return now, cust, internal, matrix, summary, quality
 
 
 def write_xlsx(path: Path, now, cust, internal, matrix):
@@ -93,9 +145,11 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
         ws.append([r["key"], r["sn"], r["pn"], r["status"], float(r["dtg"]) if r["dtg"] is not None else None, r["dock"],
                    r["due"].astimezone().replace(tzinfo=None) if r["due"] else None, r["state"]])
     ws2 = wb.create_sheet("Internal devices")
-    ws2.append(["Device ID", "SN", "Model", "Description", "Status", "Last cal date", "Interval (mo)", "Due", "State"])
+    ws2.append(["Task", "Device ID", "SN", "Model", "Description", "Type", "Cal vendor", "Oversea vendor", "Last cal date", "Interval (mo)",
+                "Due", "Send date", "Days sent", "Relative", "MAT status", "Comments", "State"])
     for r in internal:
-        ws2.append([r["dev"], r["sn"], r["model"], r["descr"], r["status"], r["cdate"], r["interval"], r["due"], r["state"]])
+        ws2.append([r["task"], r["dev"], r["sn"], r["model"], r["descr"], r["type"], r["vendor"], r["oversea"], r["cdate"], r["interval"],
+                    r["due"], r["sent"], r["sent_days"], r["rel"], r["mat"], r["comments"], r["state"]])
     red = PatternFill("solid", fgColor="F8CBAD")
     amber = PatternFill("solid", fgColor="FFE699")
     ws3 = wb.create_sheet("Matrix down")
@@ -106,7 +160,7 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     for row in ws3.iter_rows(min_row=2):
         for c in row:
             c.fill = red if row[7].value == "down" else amber
-    for sheet, col in ((ws, 8), (ws2, 9)):
+    for sheet, col in ((ws, 8), (ws2, 17)):
         for c in sheet[1]:
             c.font = Font(bold=True)
         sheet.freeze_panes = "A2"
@@ -120,7 +174,7 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     wb.save(path)
 
 
-def write_html(path: Path, now, cust, internal, matrix, window):
+def write_html(path: Path, now, cust, internal, matrix, summary, quality, window):
     def table(rows, cols):
         head = "".join(f"<th>{html.escape(h)}</th>" for h, _ in cols)
         body = "".join(
@@ -139,14 +193,25 @@ def write_html(path: Path, now, cust, internal, matrix, window):
     doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
 <style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
 th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left}}th{{background:#f3f3f3;position:sticky;top:0}}
-tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}.k{{display:inline-block;margin-right:24px}}
+tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{background:#dde9f7}}.k{{display:inline-block;margin-right:24px}}
+.kpis{{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}}.kpi{{border:1px solid #ddd;border-radius:6px;padding:8px 16px;min-width:110px}}
+.kpi b{{display:block;font-size:26px}}.kpi.r{{background:#f8cbad}}.kpi.y{{background:#ffe699}}.kpi.b{{background:#dde9f7}}
 input{{padding:6px;width:320px}}</style>
 <h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临近窗口 {window} 天未确认）</p>
-<p><input id="q" placeholder="按 SN / SO / 设备 ID 过滤…" oninput="f()"></p>
+<p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()"></p>
+<div class="kpis">
+<div class="kpi"><b>{summary['active']}</b>在管设备 (Active)</div>
+<div class="kpi r"><b>{summary['sendNow']}</b>立即送检</div>
+<div class="kpi r"><b>{summary['chase']}</b>催办(超期未返回)</div>
+<div class="kpi y"><b>{summary['book'] + summary['bookOs']}</b>{window} 天内临期(待锁档期)</div>
+<div class="kpi b"><b>{summary['track']}</b>在途跟踪</div>
+<div class="kpi"><b>{summary['none']}</b>无需动作</div>
+<div class="kpi r"><b>{ndown}</b>Matrix 停机</div></div>
 <h2>客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h2>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
-<h2>内部设备（{len(internal)}，逾期 {count(internal, 'overdue')}，临近 {count(internal, 'due soon')}）</h2>
-{table(internal, [("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("状态", "status"), ("上次校准", "cdate"), ("周期(月)", "interval"), ("到期", "due"), ("判定", "state")])}
+<h2>内部设备 · 待办（{len(internal)}）</h2>
+{table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("备注", "comments")])}
+<p style="color:#666">数据体检：Active 栏为空 {len(quality['active_blank'])} 条（ID {', '.join(quality['active_blank']) or '无'}，未计入）；Active 设备缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）。</p>
 <h2>Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
 {table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
 <script>function f(){{const q=document.getElementById('q').value.toLowerCase();
@@ -163,10 +228,10 @@ def main() -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     import psycopg
     with psycopg.connect() as conn:
-        now, cust, internal, matrix = build(conn, a.window_days)
+        now, cust, internal, matrix, summary, quality = build(conn, a.window_days)
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
-    write_html(a.out / "dashboard.html", now, cust, internal, matrix, a.window_days)
+    write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days)
     print(f"customer={len(cust)} internal={len(internal)} matrix_down={sum(r['state'] == 'overdue' for r in matrix)} -> {a.out}")
     return 0
 

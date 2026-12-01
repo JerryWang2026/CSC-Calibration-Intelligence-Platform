@@ -112,6 +112,8 @@ class Run:
                     "ON CONFLICT (data_source_id,source_locator) DO UPDATE SET source_locator=EXCLUDED.source_locator RETURNING id",
                     (self.ds, locator))
         raw = cur.fetchone()[0]
+        cur.execute("INSERT INTO source_record_presence(ingestion_run_id,raw_source_record_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
+                    (self.run, raw))
         cur.execute("INSERT INTO source_record_version(raw_source_record_id,ingestion_run_id,content,content_sha256,observed_at) "
                     "VALUES(%s,%s,%s,%s,%s) ON CONFLICT (raw_source_record_id,content_sha256) DO NOTHING RETURNING id",
                     (raw, self.run, json.dumps(content, ensure_ascii=False, default=str), sha(content), self.now))
