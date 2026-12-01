@@ -60,6 +60,8 @@ def build(conn, window: int):
             state = "unknown" if due is None else "overdue" if due < now else "open"
             cust.append(dict(key=f"{kind}:{key}", sn=sn, pn=pn, status=status, dtg=dtg, dock=dock, due=due, state=state))
         cust.sort(key=lambda r: (r["due"] is None, r["due"]))
+        # only items that need action: overdue or due within the window (plus undeterminable ones)
+        cust = [r for r in cust if r["due"] is None or r["due"] <= now + timedelta(days=window)]
         cur.execute(INTERNAL_SQL)
         internal = []
         for dev, sn, model, descr, status, cdate, interval, due, station in cur.fetchall():
@@ -67,6 +69,8 @@ def build(conn, window: int):
             if (status or "").strip().lower() != "active" or not (station or "").strip().lower().startswith("services lab"):
                 continue
             state = "unknown" if due is None else "overdue" if due < today else "due soon" if due <= today + timedelta(days=window) else "ok"
+            if state == "ok":
+                continue
             internal.append(dict(dev=dev, sn=sn, model=model, descr=descr, status=status, cdate=cdate, interval=interval, due=due, state=state))
         internal.sort(key=lambda r: (r["due"] is None, r["due"]))
         cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
