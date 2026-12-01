@@ -20,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 LOGIN_URL = "https://apex.natinst.com/apexp/f?p=NIAPEXMENU:101"
 PAGE_URL = "https://apex.natinst.com/apexp/f?p=123:12"
 SOURCE_CODE = "customer_apex"
@@ -213,7 +214,8 @@ def main() -> int:
     g.add_argument("--csv", type=Path)
     args = ap.parse_args()
     load_env()
-    text = fetch_csv() if args.fetch else args.csv.read_text(encoding="utf-8-sig")
+    import collectlib as L
+    text = L.apex_csv(PAGE_URL, {"P12_LOCATION": "SHANGHAI"}) if args.fetch else args.csv.read_text(encoding="utf-8-sig")
     rows = list(csv.DictReader(io.StringIO(text.lstrip("\ufeff"))))
     if not rows or "SN" not in rows[0]:
         print("export has no rows or unexpected header; nothing ingested", file=sys.stderr)

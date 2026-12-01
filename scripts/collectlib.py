@@ -39,8 +39,8 @@ def onedrive_root() -> Path:
     raise RuntimeError("OneDrive folder not found (set OneDriveCommercial)")
 
 
-def apex_csv(page_url: str, ids_page: str = "") -> str:
-    """Log in to APEX (read-only) and return the page's CSV export."""
+def apex_csv(page_url: str, filters: dict | None = None) -> str:
+    """Log in to APEX (read-only), optionally set page select filters, return the page's CSV export."""
     user, pwd = os.environ.get("APEX_USER"), os.environ.get("APEX_PASS")
     if not user or not pwd:
         raise RuntimeError("APEX_USER / APEX_PASS not set")
@@ -62,6 +62,10 @@ def apex_csv(page_url: str, ids_page: str = "") -> str:
             session = page.url.split("f?p=")[-1].split(":")[2] if "f?p=" in page.url else ""
             page.goto(f"{page_url}:{session}" if session else page_url, wait_until="domcontentloaded")
             page.wait_for_load_state("networkidle")
+            for item, value in (filters or {}).items():
+                page.select_option(f"#{item}", value)
+                page.get_by_role("button", name="Apply Filters").click()
+                page.wait_for_load_state("networkidle")
             ids = {n: page.locator(f"input[name='{n}']").first.get_attribute("value")
                    for n in ("p_flow_id", "p_flow_step_id", "p_instance")}
             return page.evaluate(

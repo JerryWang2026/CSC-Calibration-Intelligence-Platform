@@ -14,6 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
 
+SHANGHAI_ORG = "CSC"  # Shanghai rows carry Org=CSC in the APEX export (inferred from SO 5816163; the live fetch also filters Location=SHANGHAI)
+
 CUSTOMER_SQL = """
 SELECT DISTINCT ON (o.task_id)
        sl.key_kind, sl.source_task_key, sn.id_value AS sn, p.attributes->>'Part Number' AS pn,
@@ -22,7 +24,9 @@ FROM customer_task_observation o
 JOIN customer_cal_task t ON t.id = o.task_id
 JOIN customer_board_profile p ON p.asset_id = t.board_asset_id
 JOIN customer_task_source_link sl ON sl.task_id = t.id
+JOIN source_record_version v ON v.id = o.source_record_version_id
 LEFT JOIN asset_identifier sn ON sn.asset_id = t.board_asset_id AND sn.id_type = 'sn'
+WHERE v.content->>'Org' = %s
 ORDER BY o.task_id, o.observed_at DESC, o.id DESC
 """
 
@@ -32,7 +36,8 @@ SELECT DISTINCT ON (c.device_asset_id)
        (SELECT string_agg(DISTINCT s.id_value, ',') FROM asset_identifier s WHERE s.asset_id = c.device_asset_id AND s.id_type='sn') AS sn,
        p.attributes->>'Model' AS model, p.attributes->>'Description' AS descr,
        COALESCE(p.attributes->>'Status', p.attributes->>'Active or Deactive') AS status,
-       c.calibration_date, c.interval_months, c.calibration_due
+       c.calibration_date, c.interval_months, c.calibration_due,
+       COALESCE(p.attributes->>'Station At', p.attributes->>'Station_at') AS station
 FROM internal_cal_record c
 JOIN internal_device_profile p ON p.asset_id = c.device_asset_id
 JOIN asset_identifier d ON d.asset_id = c.device_asset_id AND d.id_type = 'device_id'
@@ -45,7 +50,7 @@ def build(conn, window: int):
     today = date.today()
     cust = []
     with conn.cursor() as cur:
-        cur.execute(CUSTOMER_SQL)
+        cur.execute(CUSTOMER_SQL, (SHANGHAI_ORG,))
         for kind, key, sn, pn, status, dtg, dock, obs in cur.fetchall():
             due = obs + timedelta(days=float(dtg)) if dtg is not None else None
             state = "unknown" if due is None else "overdue" if due < now else "open"
@@ -53,8 +58,9 @@ def build(conn, window: int):
         cust.sort(key=lambda r: (r["due"] is None, r["due"]))
         cur.execute(INTERNAL_SQL)
         internal = []
-        for dev, sn, model, descr, status, cdate, interval, due in cur.fetchall():
-            if (status or "").lower().startswith("deactiv"):
+        for dev, sn, model, descr, status, cdate, interval, due, station in cur.fetchall():
+            # confirmed: only Active devices owned by Services Lab (matched on 'Station At')
+            if (status or "").strip().lower() != "active" or not (station or "").strip().lower().startswith("services lab"):
                 continue
             state = "unknown" if due is None else "overdue" if due < today else "due soon" if due <= today + timedelta(days=window) else "ok"
             internal.append(dict(dev=dev, sn=sn, model=model, descr=descr, status=status, cdate=cdate, interval=interval, due=due, state=state))
