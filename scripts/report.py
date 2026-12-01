@@ -69,10 +69,16 @@ def build(conn, window: int):
             state = "unknown" if due is None else "overdue" if due < today else "due soon" if due <= today + timedelta(days=window) else "ok"
             internal.append(dict(dev=dev, sn=sn, model=model, descr=descr, status=status, cdate=cdate, interval=interval, due=due, state=state))
         internal.sort(key=lambda r: (r["due"] is None, r["due"]))
-    return now, cust, internal
+        cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
+                    "FROM matrix_status WHERE ingestion_run_id = (SELECT max(ingestion_run_id) FROM matrix_status) "
+                    "ORDER BY is_down DESC, downtime_end NULLS LAST, row_number")
+        matrix = [dict(bc=bc, pn=pn, ratio=ratio, start=s, end=e, reason=reason, note=note, info=info,
+                       state="overdue" if ratio == 100 else "ok")
+                  for bc, pn, ratio, s, e, reason, note, info in cur.fetchall()]
+    return now, cust, internal, matrix
 
 
-def write_xlsx(path: Path, now, cust, internal):
+def write_xlsx(path: Path, now, cust, internal, matrix):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     wb = Workbook()
@@ -88,6 +94,14 @@ def write_xlsx(path: Path, now, cust, internal):
         ws2.append([r["dev"], r["sn"], r["model"], r["descr"], r["status"], r["cdate"], r["interval"], r["due"], r["state"]])
     red = PatternFill("solid", fgColor="F8CBAD")
     amber = PatternFill("solid", fgColor="FFE699")
+    ws3 = wb.create_sheet("Matrix down")
+    ws3.append(["Booking class", "PN", "Down ratio", "Downtime start", "Downtime end", "Reason", "Note", "State"])
+    for r in matrix:
+        if r["state"] == "overdue":
+            ws3.append([r["bc"], r["pn"], float(r["ratio"]), r["start"], r["end"], r["reason"], r["note"], "down"])
+    for row in ws3.iter_rows(min_row=2):
+        for c in row:
+            c.fill = red
     for sheet, col in ((ws, 8), (ws2, 9)):
         for c in sheet[1]:
             c.font = Font(bold=True)
@@ -102,7 +116,7 @@ def write_xlsx(path: Path, now, cust, internal):
     wb.save(path)
 
 
-def write_html(path: Path, now, cust, internal, window):
+def write_html(path: Path, now, cust, internal, matrix, window):
     def table(rows, cols):
         head = "".join(f"<th>{html.escape(h)}</th>" for h, _ in cols)
         body = "".join(
@@ -116,6 +130,7 @@ def write_html(path: Path, now, cust, internal, window):
     for r in cust:
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
+    mdown = [r for r in matrix if r["state"] == "overdue"]
     doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
 <style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
 th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left}}th{{background:#f3f3f3;position:sticky;top:0}}
@@ -127,6 +142,8 @@ input{{padding:6px;width:320px}}</style>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
 <h2>内部设备（{len(internal)}，逾期 {count(internal, 'overdue')}，临近 {count(internal, 'due soon')}）</h2>
 {table(internal, [("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("状态", "status"), ("上次校准", "cdate"), ("周期(月)", "interval"), ("到期", "due"), ("判定", "state")])}
+<h2>Matrix 停机（Down ratio = 100：{len(mdown)} / 共 {len(matrix)}）</h2>
+{table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
 <script>function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}}</script></html>"""
     path.write_text(doc, encoding="utf-8")
@@ -141,11 +158,11 @@ def main() -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     import psycopg
     with psycopg.connect() as conn:
-        now, cust, internal = build(conn, a.window_days)
+        now, cust, internal, matrix = build(conn, a.window_days)
     stamp = now.astimezone().strftime("%Y%m%d")
-    write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal)
-    write_html(a.out / "dashboard.html", now, cust, internal, a.window_days)
-    print(f"customer={len(cust)} internal={len(internal)} -> {a.out}")
+    write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
+    write_html(a.out / "dashboard.html", now, cust, internal, matrix, a.window_days)
+    print(f"customer={len(cust)} internal={len(internal)} matrix_down={sum(r['state'] == 'overdue' for r in matrix)} -> {a.out}")
     return 0
 
 
