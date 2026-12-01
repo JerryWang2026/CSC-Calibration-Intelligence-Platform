@@ -21,6 +21,10 @@ SELECT DISTINCT ON (o.task_id)
        sl.key_kind, sl.source_task_key, sn.id_value AS sn, p.attributes->>'Part Number' AS pn,
        o.service_status, o.dtg_days, o.dock_date, o.observed_at
 FROM customer_task_observation o
+JOIN customer_task_presence pr ON pr.task_id = o.task_id AND pr.source_record_version_id = o.source_record_version_id
+  AND pr.ingestion_run_id = (SELECT max(r.id) FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id
+                             WHERE s.code = 'customer_apex' AND r.status LIKE 'completed%%'
+                               AND EXISTS (SELECT 1 FROM customer_task_presence x WHERE x.ingestion_run_id = r.id))
 JOIN customer_cal_task t ON t.id = o.task_id
 JOIN customer_board_profile p ON p.asset_id = t.board_asset_id
 JOIN customer_task_source_link sl ON sl.task_id = t.id

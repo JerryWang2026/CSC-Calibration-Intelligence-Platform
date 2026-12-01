@@ -154,6 +154,11 @@ def ingest(conn, rows: list[dict], params: dict) -> dict:
                     v = cur.fetchone()
                     if v is None:
                         stats["unchanged"] += 1
+                        cur.execute("INSERT INTO customer_task_presence(ingestion_run_id,task_id,source_record_version_id) "
+                                    "SELECT %s, l.task_id, ver.id FROM customer_task_source_link l, source_record_version ver "
+                                    "WHERE l.data_source_id=%s AND l.key_kind=%s AND l.source_task_key=%s "
+                                    "AND ver.raw_source_record_id=%s AND ver.content_sha256=%s "
+                                    "ON CONFLICT DO NOTHING", (run, ds, kind, key, raw, sha(row)))
                         continue
                     ver = v[0]
                     stats["new_versions"] += 1
@@ -192,6 +197,8 @@ def ingest(conn, rows: list[dict], params: dict) -> dict:
                     cur.execute("INSERT INTO customer_task_observation(task_id,source_record_version_id,observed_at,dtg_days,dock_date,service_status) "
                                 "VALUES(%s,%s,%s,%s,%s,%s)",
                                 (task, ver, now, dtg, dock, row.get("Service Status", "").strip() or None))
+                    cur.execute("INSERT INTO customer_task_presence(ingestion_run_id,task_id,source_record_version_id) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
+                                (run, task, ver))
         except Exception as e:  # keep going; record per-row failure
             stats["errors"] += 1
             with conn.cursor() as cur:
