@@ -71,9 +71,9 @@ def build(conn, window: int):
         internal.sort(key=lambda r: (r["due"] is None, r["due"]))
         cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
                     "FROM matrix_status WHERE ingestion_run_id = (SELECT max(ingestion_run_id) FROM matrix_status) "
-                    "ORDER BY is_down DESC, downtime_end NULLS LAST, row_number")
+                    "ORDER BY is_down DESC, down_ratio DESC NULLS LAST, downtime_end NULLS LAST, row_number")
         matrix = [dict(bc=bc, pn=pn, ratio=ratio, start=s, end=e, reason=reason, note=note, info=info,
-                       state="overdue" if ratio == 100 else "ok")
+                       state="overdue" if ratio == 100 else "due soon" if ratio and ratio > 0 else "ok")
                   for bc, pn, ratio, s, e, reason, note, info in cur.fetchall()]
     return now, cust, internal, matrix
 
@@ -97,11 +97,11 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     ws3 = wb.create_sheet("Matrix down")
     ws3.append(["Booking class", "PN", "Down ratio", "Downtime start", "Downtime end", "Reason", "Note", "State"])
     for r in matrix:
-        if r["state"] == "overdue":
-            ws3.append([r["bc"], r["pn"], float(r["ratio"]), r["start"], r["end"], r["reason"], r["note"], "down"])
+        if r["state"] != "ok":
+            ws3.append([r["bc"], r["pn"], float(r["ratio"]), r["start"], r["end"], r["reason"], r["note"], "down" if r["state"] == "overdue" else "partial"])
     for row in ws3.iter_rows(min_row=2):
         for c in row:
-            c.fill = red
+            c.fill = red if row[7].value == "down" else amber
     for sheet, col in ((ws, 8), (ws2, 9)):
         for c in sheet[1]:
             c.font = Font(bold=True)
@@ -130,7 +130,8 @@ def write_html(path: Path, now, cust, internal, matrix, window):
     for r in cust:
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
-    mdown = [r for r in matrix if r["state"] == "overdue"]
+    mdown = [r for r in matrix if r["state"] != "ok"]
+    ndown = sum(r["state"] == "overdue" for r in matrix)
     doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
 <style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
 th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left}}th{{background:#f3f3f3;position:sticky;top:0}}
@@ -142,7 +143,7 @@ input{{padding:6px;width:320px}}</style>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
 <h2>内部设备（{len(internal)}，逾期 {count(internal, 'overdue')}，临近 {count(internal, 'due soon')}）</h2>
 {table(internal, [("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("状态", "status"), ("上次校准", "cdate"), ("周期(月)", "interval"), ("到期", "due"), ("判定", "state")])}
-<h2>Matrix 停机（Down ratio = 100：{len(mdown)} / 共 {len(matrix)}）</h2>
+<h2>Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
 {table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
 <script>function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}}</script></html>"""
