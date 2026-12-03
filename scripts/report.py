@@ -241,6 +241,24 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
              f"｜临期 {summary['book'] + summary['bookOs']}（国内{domestic}天/海外{window}天）｜在途 {summary['track']}｜Matrix 停机 "
              f"{sum(r['state'] == 'overdue' for r in matrix)}｜客户任务 {len(cust)}｜现场待办 {len(summary.get('onsite', []))}")
     ndown = sum(r["state"] == "overdue" for r in matrix)
+    on_cnt = {s: sum(1 for r in onsite if r["sec"] == s) for s in ("进行中", "已确认排期", "待排期", "潜在需求")}
+    nxt = next((r for r in onsite if r["sec"] in ("进行中", "已确认排期") and r["start"] != "9999"), None)
+    nxt_s = f"最近：{nxt['who']} {nxt['when'].split(' ~ ')[0]} {nxt['customer']}" if nxt else "暂无已排日期的现场任务"
+    nodate = sum(1 for r in onsite if r["start"] == "9999")
+    first_wk = summary["schedule"][0] if summary["schedule"] else None
+    wk_s = f"最早一周 {first_wk[0]:%m-%d}（国内 {first_wk[1]['dom']}/海外 {first_wk[1]['os']}）" if first_wk else "无"
+    biz_sum = [
+        f"客户板卡：{len(cust)} 条待处理，其中逾期 {count(cust, 'overdue')}" if cust else "客户板卡：无待处理",
+        f"Matrix：{ndown} 个板卡类别完全停机" if ndown else "Matrix：无完全停机",
+        f"现场校准：进行中 {on_cnt['进行中']}、已确认 {on_cnt['已确认排期']}、待排期 {on_cnt['待排期']}；{nxt_s}" + (f"；{nodate} 条还没填日期" if nodate else ""),
+    ]
+    dev_sum = [
+        f"紧急：{summary['sendNow']} 台该送未送，{summary['chase']} 台送出后超期未返回" if summary["sendNow"] or summary["chase"] else "紧急：无",
+        f"临期：{summary['book'] + summary['bookOs']} 台（国内 {domestic} 天 / 海外 {window} 天内）；在途 {summary['track']} 台",
+        f"未来 {horizon} 天共 {len(summary['schedule'])} 周有送校需求，{wk_s}",
+        f"数据体检：{len(quality['active_blank'])} 条 Active 为空，{len(quality['missing_due'])} 条缺到期日，{len(quality['bad_date'])} 处日期异常",
+    ]
+    li = lambda xs: "".join(f"<li>{html.escape(x)}</li>" for x in xs)
     doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
 <style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
 th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left}}th{{background:#f3f3f3;position:sticky;top:0}}
@@ -257,12 +275,13 @@ tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{backg
 .kpi.all{{border-left-color:#555}}
 h2{{scroll-margin-top:8px}}tr.hl{{outline:2px solid #333}}
 h2.grp{{margin-top:32px;padding:8px 14px;color:#fff;border-radius:6px}}h2.biz{{background:#8e44ad}}h2.dev{{background:#2e6da4}}
-h3{{margin:18px 0 4px}}
+h3{{margin:18px 0 4px}}h3[id]{{cursor:pointer}}ul.sum{{margin:8px 0;line-height:1.7;font-size:15px}}
 input{{padding:6px;width:320px}}</style>
 <h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临期窗口：国内 {domestic} 天 / 海外 {window} 天）</p>
 <p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()">
 <button onclick="csv()">导出 CSV（内部设备待办）</button> <button onclick="copySum()">复制摘要</button> <span id="msg"></span></p>
-<h2 class="grp biz">业务 · 客户板卡 / Matrix</h2>
+<h2 class="grp biz">业务 · 客户板卡 / Matrix / 现场校准</h2>
+<ul class="sum">{li(biz_sum)}</ul>
 <div class="kpis">
 <div class="kpi all" onclick="go('sec-cust','')"><b>{len(cust)}</b>客户板卡任务</div>
 <div class="kpi onsite" onclick="go('sec-onsite','')"><b>{len(onsite)}</b>现场校准待办</div>
@@ -274,6 +293,7 @@ input{{padding:6px;width:320px}}</style>
 <h3 id="sec-matrix">Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h3>
 {table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
 <h2 class="grp dev">设备维护 · 内部设备（Standards List）</h2>
+<ul class="sum">{li(dev_sum)}</ul>
 <div class="kpis">
 <div class="kpi all" onclick="go('sec-int','')"><b>{summary['active']}</b>在管设备 (Active)</div>
 <div class="kpi sendNow" onclick="go('sec-int','sendNow')"><b>{summary['sendNow']}</b>立即送检</div>
@@ -291,11 +311,16 @@ input{{padding:6px;width:320px}}</style>
 · 日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）；送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）</p>
 <h3 id="sec-sched">未来 {horizon} 天送校排期（未送校，按到期周）</h3>
 <table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead><tbody>{sched_rows}</tbody></table>
-<script>let tf='';function f(){{const q=document.getElementById('q').value.toLowerCase();
+<script>let tf='';
+function tg(h,show){{const t=h.nextElementSibling;if(!t||t.tagName!=='TABLE')return;
+const s=show===undefined?t.style.display==='none':show;t.style.display=s?'':'none';
+h.dataset.t=h.dataset.t||h.textContent.replace(/^[▸▾] /,'');h.textContent=(s?'▾ ':'▸ ')+h.dataset.t}}
+document.querySelectorAll('h3[id]').forEach(h=>{{tg(h,false);h.onclick=()=>tg(h)}});
+function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>{{const t=r.dataset.task||'';
 const okTask=!tf||!t||t==='matrix'||tf.split(',').includes(t);
 r.style.display=okTask&&r.innerText.toLowerCase().includes(q)?'':'none'}})}}
-function go(id,t){{tf=t;f();const e=document.getElementById(id);e.scrollIntoView({{behavior:'smooth'}});
+function go(id,t){{tf=t;f();const e=document.getElementById(id);tg(e,true);e.scrollIntoView({{behavior:'smooth'}});
 e.style.background='#ffffaa';setTimeout(()=>e.style.background='',1500);
 document.getElementById('msg').textContent=t?'已筛选，再次点击「在管设备」可清除':''}}
 function csv(){{const t=document.getElementById('sec-int').nextElementSibling;
