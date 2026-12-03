@@ -48,6 +48,27 @@ JOIN raw_source_record rr ON rr.id = p.raw_source_record_id AND rr.source_locato
 JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_id = rr.id ORDER BY id DESC LIMIT 1) v ON true
 """
 
+ONSITE_SQL = INTERNAL_SQL.replace("'standards_list'", "'onsite_record'").replace("'standards:%%'", "'onsite:%%'")
+ONSITE_SECTIONS = {"progress": (0, "进行中"), "confirmed": (1, "已确认排期"), "waiting": (2, "待排期"), "potential": (3, "潜在需求")}
+
+
+def load_onsite(conn):
+    """Open on-site jobs (completed ones are hidden), ordered by section then start date."""
+    out = []
+    with conn.cursor() as cur:
+        cur.execute(ONSITE_SQL)
+        for (c,) in cur.fetchall():
+            if c["section"] not in ONSITE_SECTIONS:
+                continue
+            boards = ", ".join(f"{k}×{v}" for k, v in c["boards"].items())
+            when = f"{c['start'] or '?'} ~ {c['end'] or '?'}"
+            out.append(dict(order=ONSITE_SECTIONS[c["section"]][0], sec=ONSITE_SECTIONS[c["section"]][1], who=c["who"] or "未指派",
+                            when=when, start=c["start"] or "9999", customer=c["customer"], province=c["province"], boards=boards,
+                            memo=c["memo"], oss=c["oss"], state="ok", tk="onsite"))
+    out.sort(key=lambda r: (r["order"], r["start"]))
+    return out
+
+
 TASKS = {  # level, label, row state; criteria follow the existing daily report (日报 rules.json / TASK_DEFS)
     "sendNow": (0, "立即送检 · 联系 vendor", "overdue"),
     "chase": (1, "催办 vendor · 超期未返回", "overdue"),
@@ -211,13 +232,14 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     for r in cust:
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
+    onsite = summary.get("onsite", [])
     mdown = [dict(r, tk="matrix") for r in matrix if r["state"] != "ok"]
     sched_rows = "".join(
         f"<tr><td>{wk:%Y-%m-%d}</td><td>{w['dom']}</td><td>{w['os']}</td><td>{html.escape(', '.join(w['ids']))}</td></tr>"
         for wk, w in summary["schedule"]) or "<tr><td colspan=4>无</td></tr>"
     share = (f"CSC 校准看板 {now.astimezone():%Y-%m-%d}｜Active {summary['active']}｜立即送检 {summary['sendNow']}｜催办 {summary['chase']}"
              f"｜临期 {summary['book'] + summary['bookOs']}（国内{domestic}天/海外{window}天）｜在途 {summary['track']}｜Matrix 停机 "
-             f"{sum(r['state'] == 'overdue' for r in matrix)}｜客户任务 {len(cust)}")
+             f"{sum(r['state'] == 'overdue' for r in matrix)}｜客户任务 {len(cust)}｜现场待办 {len(summary.get('onsite', []))}")
     ndown = sum(r["state"] == "overdue" for r in matrix)
     doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
 <style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
@@ -231,6 +253,7 @@ tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{backg
 .kpi.track,tr.t-track{{background:#cfe2f7}}.kpi.track{{border-left-color:#2e86de}}
 .kpi.none{{background:#d8f0d8;border-left-color:#27ae60;cursor:default}}
 .kpi.matrix,tr.t-matrix{{background:#e3d2f2}}.kpi.matrix{{border-left-color:#8e44ad}}
+.kpi.onsite,tr.t-onsite{{background:#d5f0ee}}.kpi.onsite{{border-left-color:#16a085}}
 .kpi.all{{border-left-color:#555}}
 h2{{scroll-margin-top:8px}}tr.hl{{outline:2px solid #333}}
 h2.grp{{margin-top:32px;padding:8px 14px;color:#fff;border-radius:6px}}h2.biz{{background:#8e44ad}}h2.dev{{background:#2e6da4}}
@@ -242,7 +265,10 @@ input{{padding:6px;width:320px}}</style>
 <h2 class="grp biz">业务 · 客户板卡 / Matrix</h2>
 <div class="kpis">
 <div class="kpi all" onclick="go('sec-cust','')"><b>{len(cust)}</b>客户板卡任务</div>
+<div class="kpi onsite" onclick="go('sec-onsite','')"><b>{len(onsite)}</b>现场校准待办</div>
 <div class="kpi matrix" onclick="go('sec-matrix','')"><b>{ndown}</b>Matrix 停机</div></div>
+<h3 id="sec-onsite">现场校准排班（未完成 {len(onsite)}）</h3>
+{table(onsite, [("状态", "sec"), ("谁", "who"), ("时间", "when"), ("客户", "customer"), ("省份", "province"), ("板卡类型 × 数量", "boards"), ("OSS", "oss"), ("备注", "memo")])}
 <h3 id="sec-cust">客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h3>
 {table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
 <h3 id="sec-matrix">Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h3>
@@ -294,6 +320,7 @@ def main() -> int:
     import psycopg
     with psycopg.connect() as conn:
         now, cust, internal, matrix, summary, quality = build(conn, a.window_days, a.domestic_days, a.horizon_days)
+        summary["onsite"] = load_onsite(conn)
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
     write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)
