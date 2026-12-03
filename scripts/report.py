@@ -233,10 +233,21 @@ tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{backg
 .kpi.matrix,tr.t-matrix{{background:#e3d2f2}}.kpi.matrix{{border-left-color:#8e44ad}}
 .kpi.all{{border-left-color:#555}}
 h2{{scroll-margin-top:8px}}tr.hl{{outline:2px solid #333}}
+h2.grp{{margin-top:32px;padding:8px 14px;color:#fff;border-radius:6px}}h2.biz{{background:#8e44ad}}h2.dev{{background:#2e6da4}}
+h3{{margin:18px 0 4px}}
 input{{padding:6px;width:320px}}</style>
 <h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临期窗口：国内 {domestic} 天 / 海外 {window} 天）</p>
 <p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()">
 <button onclick="csv()">导出 CSV（内部设备待办）</button> <button onclick="copySum()">复制摘要</button> <span id="msg"></span></p>
+<h2 class="grp biz">业务 · 客户板卡 / Matrix</h2>
+<div class="kpis">
+<div class="kpi all" onclick="go('sec-cust','')"><b>{len(cust)}</b>客户板卡任务</div>
+<div class="kpi matrix" onclick="go('sec-matrix','')"><b>{ndown}</b>Matrix 停机</div></div>
+<h3 id="sec-cust">客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h3>
+{table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
+<h3 id="sec-matrix">Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h3>
+{table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
+<h2 class="grp dev">设备维护 · 内部设备（Standards List）</h2>
 <div class="kpis">
 <div class="kpi all" onclick="go('sec-int','')"><b>{summary['active']}</b>在管设备 (Active)</div>
 <div class="kpi sendNow" onclick="go('sec-int','sendNow')"><b>{summary['sendNow']}</b>立即送检</div>
@@ -244,22 +255,16 @@ input{{padding:6px;width:320px}}</style>
 <div class="kpi due" onclick="go('sec-int','book,bookOs')"><b>{summary['book'] + summary['bookOs']}</b>临期(国内 {domestic} 天 / 海外 {window} 天)</div>
 <div class="kpi track" onclick="go('sec-int','track')"><b>{summary['track']}</b>在途跟踪</div>
 <div class="kpi none"><b>{summary['none']}</b>无需动作</div>
-<div class="kpi matrix" onclick="go('sec-matrix','')"><b>{ndown}</b>Matrix 停机</div>
-<div class="kpi all" onclick="go('sec-cust','')"><b>{len(cust)}</b>客户板卡任务</div>
 <div class="kpi all" onclick="go('sec-sched','')"><b>{len(summary['schedule'])}</b>排期周数</div></div>
-<h2 id="sec-cust">客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h2>
-{table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
-<h2 id="sec-int">内部设备 · 待办（{len(internal)}）</h2>
+<h3 id="sec-int">待办设备（{len(internal)}）</h3>
 {table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("MAT", "mat"), ("Station", "station"), ("Support cards", "cards"), ("2027省钱", "saving"), ("Projection", "projection"), ("EOL", "eol"), ("备注", "comments")])}
 <p style="color:#666">数据体检（Active 设备）：<br>
 · Active 栏为空 {len(quality['active_blank'])} 条（{', '.join(quality['active_blank']) or '无'}，未计入）<br>
 · 缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）<br>
 · 缺设备 ID {quality['missing_id']} 条；重复 ID {len(quality['dup_id'])} 个（{', '.join(quality['dup_id']) or '无'}）<br>
 · 日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）；送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）</p>
-<h2 id="sec-sched">未来 {horizon} 天送校排期（未送校，按到期周）</h2>
+<h3 id="sec-sched">未来 {horizon} 天送校排期（未送校，按到期周）</h3>
 <table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead><tbody>{sched_rows}</tbody></table>
-<h2 id="sec-matrix">Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h2>
-{table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
 <script>let tf='';function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>{{const t=r.dataset.task||'';
 const okTask=!tf||!t||t==='matrix'||tf.split(',').includes(t);
@@ -267,7 +272,7 @@ r.style.display=okTask&&r.innerText.toLowerCase().includes(q)?'':'none'}})}}
 function go(id,t){{tf=t;f();const e=document.getElementById(id);e.scrollIntoView({{behavior:'smooth'}});
 e.style.background='#ffffaa';setTimeout(()=>e.style.background='',1500);
 document.getElementById('msg').textContent=t?'已筛选，再次点击「在管设备」可清除':''}}
-function csv(){{const t=document.querySelectorAll('table')[1];
+function csv(){{const t=document.getElementById('sec-int').nextElementSibling;
 const rows=[...t.querySelectorAll('tr')].filter(r=>r.style.display!=='none').map(r=>[...r.children].map(c=>'"'+c.innerText.replace(/"/g,'""')+'"').join(','));
 const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+rows.join('\\r\\n')],{{type:'text/csv'}}));
 a.download='internal-devices-{now.astimezone():%Y%m%d}.csv';a.click()}}
