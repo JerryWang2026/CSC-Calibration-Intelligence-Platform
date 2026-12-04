@@ -219,117 +219,211 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
 
 
 def write_html(path: Path, now, cust, internal, matrix, summary, quality, window, domestic=15, horizon=90):
-    def table(rows, cols):
-        head = "".join(f"<th>{html.escape(h)}</th>" for h, _ in cols)
-        body = "".join(
-            f"<tr class='{r['state'].replace(' ', '-')} t-{r.get('tk', '')}' data-task='{r.get('tk', '')}'>" + "".join(f"<td>{html.escape(str(r[k]) if r[k] is not None else '')}</td>" for _, k in cols) + "</tr>"
-            for r in rows)
-        return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
-
-    def count(rows, s):
-        return sum(1 for r in rows if r["state"] == s)
-
+    """Pyramid layout: one-sentence verdict -> three area cards -> details on demand (collapsed)."""
+    esc = html.escape
+    loc = now.astimezone()
+    onsite = summary.get("onsite", [])
     for r in cust:
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
-    onsite = summary.get("onsite", [])
-    mdown = [dict(r, tk="matrix") for r in matrix if r["state"] != "ok"]
-    sched_rows = "".join(
-        f"<tr><td>{wk:%Y-%m-%d}</td><td>{w['dom']}</td><td>{w['os']}</td><td>{html.escape(', '.join(w['ids']))}</td></tr>"
-        for wk, w in summary["schedule"]) or "<tr><td colspan=4>无</td></tr>"
-    share = (f"CSC 校准看板 {now.astimezone():%Y-%m-%d}｜Active {summary['active']}｜立即送检 {summary['sendNow']}｜催办 {summary['chase']}"
-             f"｜临期 {summary['book'] + summary['bookOs']}（国内{domestic}天/海外{window}天）｜在途 {summary['track']}｜Matrix 停机 "
-             f"{sum(r['state'] == 'overdue' for r in matrix)}｜客户任务 {len(cust)}｜现场待办 {len(summary.get('onsite', []))}")
+    mdown = [r for r in matrix if r["state"] != "ok"]
     ndown = sum(r["state"] == "overdue" for r in matrix)
-    on_cnt = {s: sum(1 for r in onsite if r["sec"] == s) for s in ("进行中", "已确认排期", "待排期", "潜在需求")}
-    nxt = next((r for r in onsite if r["sec"] in ("进行中", "已确认排期") and r["start"] != "9999"), None)
-    nxt_s = f"最近：{nxt['who']} {nxt['when'].split(' ~ ')[0]} {nxt['customer']}" if nxt else "暂无已排日期的现场任务"
-    nodate = sum(1 for r in onsite if r["start"] == "9999")
-    first_wk = summary["schedule"][0] if summary["schedule"] else None
-    wk_s = f"最早一周 {first_wk[0]:%m-%d}（国内 {first_wk[1]['dom']}/海外 {first_wk[1]['os']}）" if first_wk else "无"
-    biz_sum = [
-        f"客户板卡：{len(cust)} 条待处理，其中逾期 {count(cust, 'overdue')}" if cust else "客户板卡：无待处理",
-        f"Matrix：{ndown} 个板卡类别完全停机" if ndown else "Matrix：无完全停机",
-        f"现场校准：进行中 {on_cnt['进行中']}、已确认 {on_cnt['已确认排期']}、待排期 {on_cnt['待排期']}；{nxt_s}" + (f"；{nodate} 条还没填日期" if nodate else ""),
-    ]
-    dev_sum = [
-        f"紧急：{summary['sendNow']} 台该送未送，{summary['chase']} 台送出后超期未返回" if summary["sendNow"] or summary["chase"] else "紧急：无",
-        f"临期：{summary['book'] + summary['bookOs']} 台（国内 {domestic} 天 / 海外 {window} 天内）；在途 {summary['track']} 台",
-        f"未来 {horizon} 天共 {len(summary['schedule'])} 周有送校需求，{wk_s}",
-        f"数据体检：{len(quality['active_blank'])} 条 Active 为空，{len(quality['missing_due'])} 条缺到期日，{len(quality['bad_date'])} 处日期异常",
-    ]
-    li = lambda xs: "".join(f"<li>{html.escape(x)}</li>" for x in xs)
-    doc = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>CSC 校准看板</title>
-<style>body{{font:14px system-ui;margin:24px}}table{{border-collapse:collapse;width:100%;margin:8px 0 28px}}
-th,td{{border:1px solid #ddd;padding:4px 8px;text-align:left}}th{{background:#f3f3f3;position:sticky;top:0}}
-tr.overdue{{background:#f8cbad}}tr.due-soon{{background:#ffe699}}tr.track{{background:#dde9f7}}.k{{display:inline-block;margin-right:24px}}
-.kpis{{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}}.kpi{{border:1px solid #ddd;border-radius:6px;padding:8px 16px;min-width:110px}}
-.kpi b{{display:block;font-size:26px}}.kpi{{cursor:pointer;border-left:6px solid #bbb;transition:transform .1s}}.kpi:hover{{transform:translateY(-2px);box-shadow:0 2px 6px #0003}}
-.kpi.sendNow,tr.t-sendNow{{background:#f4a6a0}}.kpi.sendNow{{border-left-color:#c0392b}}
-.kpi.chase,tr.t-chase{{background:#f9c89b}}.kpi.chase{{border-left-color:#e67e22}}
-.kpi.due,tr.t-book,tr.t-bookOs{{background:#fff0a8}}.kpi.due{{border-left-color:#d4ac0d}}
-.kpi.track,tr.t-track{{background:#cfe2f7}}.kpi.track{{border-left-color:#2e86de}}
-.kpi.none{{background:#d8f0d8;border-left-color:#27ae60;cursor:default}}
-.kpi.matrix,tr.t-matrix{{background:#e3d2f2}}.kpi.matrix{{border-left-color:#8e44ad}}
-.kpi.onsite,tr.t-onsite{{background:#d5f0ee}}.kpi.onsite{{border-left-color:#16a085}}
-.kpi.all{{border-left-color:#555}}
-h2{{scroll-margin-top:8px}}tr.hl{{outline:2px solid #333}}
-h2.grp{{margin-top:32px;padding:8px 14px;color:#fff;border-radius:6px}}h2.biz{{background:#8e44ad}}h2.dev{{background:#2e6da4}}
-h3{{margin:18px 0 4px}}h3[id]{{cursor:pointer}}ul.sum{{margin:8px 0;line-height:1.7;font-size:15px}}
-input{{padding:6px;width:320px}}</style>
-<h1>CSC 校准看板</h1><p>生成时间 {now.astimezone():%Y-%m-%d %H:%M}（默认规则，规则引擎未接入；临期窗口：国内 {domestic} 天 / 海外 {window} 天）</p>
-<p><input id="q" placeholder="按 SN / SO / 设备 ID / vendor 过滤…" oninput="f()">
-<button onclick="csv()">导出 CSV（内部设备待办）</button> <button onclick="copySum()">复制摘要</button> <span id="msg"></span></p>
-<h2 class="grp biz">业务 · 客户板卡 / Matrix / 现场校准</h2>
-<ul class="sum">{li(biz_sum)}</ul>
-<div class="kpis">
-<div class="kpi all" onclick="go('sec-cust','')"><b>{len(cust)}</b>客户板卡任务</div>
-<div class="kpi onsite" onclick="go('sec-onsite','')"><b>{len(onsite)}</b>现场校准待办</div>
-<div class="kpi matrix" onclick="go('sec-matrix','')"><b>{ndown}</b>Matrix 停机</div></div>
-<h3 id="sec-onsite">现场校准排班（未完成 {len(onsite)}）</h3>
-{table(onsite, [("状态", "sec"), ("谁", "who"), ("时间", "when"), ("客户", "customer"), ("省份", "province"), ("板卡类型 × 数量", "boards"), ("OSS", "oss"), ("备注", "memo")])}
-<h3 id="sec-cust">客户板卡任务（{len(cust)}，逾期 {count(cust, 'overdue')}）</h3>
-{table(cust, [("任务键", "key"), ("SN", "sn"), ("料号", "pn"), ("状态", "status"), ("DTG(天)", "dtg_s"), ("Dock", "dock"), ("到期", "due_s"), ("判定", "state")])}
-<h3 id="sec-matrix">Matrix 停机（完全停机 100：{ndown}，部分停机：{len(mdown) - ndown}，共 {len(matrix)} 行）</h3>
-{table(mdown, [("Booking Class", "bc"), ("PN", "pn"), ("Down ratio", "ratio"), ("开始", "start"), ("结束", "end"), ("原因", "reason"), ("备注", "note")])}
-<h2 class="grp dev">设备维护 · 内部设备（Standards List）</h2>
-<ul class="sum">{li(dev_sum)}</ul>
-<div class="kpis">
-<div class="kpi all" onclick="go('sec-int','')"><b>{summary['active']}</b>在管设备 (Active)</div>
-<div class="kpi sendNow" onclick="go('sec-int','sendNow')"><b>{summary['sendNow']}</b>立即送检</div>
-<div class="kpi chase" onclick="go('sec-int','chase')"><b>{summary['chase']}</b>催办(超期未返回)</div>
-<div class="kpi due" onclick="go('sec-int','book,bookOs')"><b>{summary['book'] + summary['bookOs']}</b>临期(国内 {domestic} 天 / 海外 {window} 天)</div>
-<div class="kpi track" onclick="go('sec-int','track')"><b>{summary['track']}</b>在途跟踪</div>
-<div class="kpi none"><b>{summary['none']}</b>无需动作</div>
-<div class="kpi all" onclick="go('sec-sched','')"><b>{len(summary['schedule'])}</b>排期周数</div></div>
-<h3 id="sec-int">待办设备（{len(internal)}）</h3>
-{table(internal, [("动作", "task"), ("设备 ID", "dev"), ("SN", "sn"), ("型号", "model"), ("描述", "descr"), ("Cal vendor", "vendor"), ("海外", "oversea"), ("上次校准", "cdate"), ("到期", "due"), ("送校日期", "sent"), ("已送(天)", "sent_days"), ("相对到期", "rel"), ("MAT", "mat"), ("Station", "station"), ("Support cards", "cards"), ("2027省钱", "saving"), ("Projection", "projection"), ("EOL", "eol"), ("备注", "comments")])}
-<p style="color:#666">数据体检（Active 设备）：<br>
-· Active 栏为空 {len(quality['active_blank'])} 条（{', '.join(quality['active_blank']) or '无'}，未计入）<br>
-· 缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）<br>
-· 缺设备 ID {quality['missing_id']} 条；重复 ID {len(quality['dup_id'])} 个（{', '.join(quality['dup_id']) or '无'}）<br>
-· 日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）；送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）</p>
-<h3 id="sec-sched">未来 {horizon} 天送校排期（未送校，按到期周）</h3>
-<table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead><tbody>{sched_rows}</tbody></table>
-<script>let tf='';
-function tg(h,show){{const t=h.nextElementSibling;if(!t||t.tagName!=='TABLE')return;
-const s=show===undefined?t.style.display==='none':show;t.style.display=s?'':'none';
-h.dataset.t=h.dataset.t||h.textContent.replace(/^[▸▾] /,'');h.textContent=(s?'▾ ':'▸ ')+h.dataset.t}}
-document.querySelectorAll('h3[id]').forEach(h=>{{tg(h,false);h.onclick=()=>tg(h)}});
+    n_send, n_chase, n_track = summary["sendNow"], summary["chase"], summary["track"]
+    n_soon = summary["book"] + summary["bookOs"]
+    urgent = n_send + n_chase
+    cust_over = sum(r["state"] == "overdue" for r in cust)
+    on_cnt = {s: sum(r["sec"] == s for r in onsite) for s in ("进行中", "已确认排期", "待排期", "潜在需求")}
+    dated = [r for r in onsite if r["start"] != "9999"]
+    nodate = len(onsite) - len(dated)
+
+    def short(when):
+        return " – ".join(p[5:] if len(p) == 10 else p for p in when.split(" ~ "))
+
+    # level 1 of the pyramid: the single most important conclusion
+    if urgent:
+        title = f"今天有 {urgent} 台设备需要立即处理"
+        lede = [f"{n_send} 台该送未送，{n_chase} 台送出后超期未回。"]
+    elif cust_over:
+        title = f"{cust_over} 条客户板卡任务已逾期"
+        lede = []
+    elif n_soon:
+        title = f"{n_soon} 台设备即将到期，先锁定档期"
+        lede = []
+    else:
+        title = "今天没有紧急事项"
+        lede = []
+    rest = []
+    if n_soon and urgent:
+        rest.append(f"{n_soon} 台临期")
+    if ndown:
+        rest.append(f"{ndown} 个 Matrix 类别停机")
+    if cust:
+        rest.append(f"{len(cust)} 条客户板卡任务")
+    if rest:
+        lede.append("另有 " + "、".join(rest) + "。")
+
+    share = (f"CSC 校准看板 {loc:%Y-%m-%d}｜{title}｜立即送检 {n_send}｜超期未回 {n_chase}｜临期 {n_soon}"
+             f"（国内{domestic}天/海外{window}天）｜在途 {n_track}｜Matrix 停机 {ndown}｜客户任务 {len(cust)}｜现场待办 {len(onsite)}")
+
+    # level 2: one card per area, each row opens its detail
+    def row(sev, label, value, target, task="", sub=""):
+        sub_html = f"<small>{esc(sub)}</small>" if sub else ""
+        return (f"<button class='row' onclick=\"go('{target}','{task}')\"><i class='dot {sev}'></i>"
+                f"<span class='lbl'>{esc(label)}{sub_html}</span><b>{value}</b><em>›</em></button>")
+
+    dev_card = "".join([
+        row("r", "立即送检", n_send, "d-int", "sendNow", "过期且未送出"),
+        row("r", "超期未回", n_chase, "d-int", "chase", "已送出，催 vendor"),
+        row("o", "临期", n_soon, "d-int", "book,bookOs", f"国内 {domestic} 天 · 海外 {window} 天内"),
+        row("b", "在途", n_track, "d-int", "track", "已送出，未到期"),
+    ])
+    if dated:
+        nx = dated[0]
+        verb = "正在进行" if nx["sec"] == "进行中" else "下一个"
+        nxt = (f"<div class='next'><span>{verb}</span><strong>{esc(nx['customer'])}</strong>"
+               f"<p>{esc(nx['who'])} · {esc(short(nx['when']))}</p><p class='mute'>{esc(nx['boards'] or '板卡未填')}</p></div>")
+    else:
+        nxt = "<div class='next'><span>下一个</span><strong>暂无已排日期的任务</strong></div>"
+    site_card = nxt + "".join([
+        row("g", "进行中", on_cnt["进行中"], "d-onsite"),
+        row("b", "已确认排期", on_cnt["已确认排期"], "d-onsite"),
+        row("n", "待排期", on_cnt["待排期"] + on_cnt["潜在需求"], "d-onsite", "", f"{nodate} 条未填日期" if nodate else ""),
+    ])
+    biz_card = "".join([
+        row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "", f"逾期 {cust_over}"),
+        row("r" if ndown else "n", "Matrix 停机", ndown, "d-matrix", "", f"另有 {len(mdown) - ndown} 个部分停机" if len(mdown) > ndown else ""),
+    ])
+    q_issues = len(quality["active_blank"]) + len(quality["missing_due"]) + quality["missing_id"] + len(quality["dup_id"]) + len(quality["bad_date"]) + len(quality["sent_future"])
+
+    # level 3: detail tables, collapsed until asked for
+    def table(rows, cols, sev, tid=""):
+        head = "".join(f"<th class='{'x' if x else ''}'>{esc(h)}</th>" for h, _, x in cols)
+        trs = []
+        for r in rows:
+            tds = []
+            for i, (_, k, x) in enumerate(cols):
+                dot = f"<i class='dot {sev(r)}'></i>" if i == 0 else ""
+                val = esc(str(r[k])) if r[k] is not None else ""
+                tds.append(f"<td class='{'x' if x else ''}'>{dot}{val}</td>")
+            trs.append(f"<tr data-task='{r.get('tk', '')}'>{''.join(tds)}</tr>")
+        body = "".join(trs)
+        empty = "" if rows else "<p class='empty'>没有需要处理的项目。</p>"
+        return f"<div class='scroll'><table{f' id={tid}' if tid else ''}><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>{empty}"
+
+    def sec_int(r):
+        return {"sendNow": "r", "chase": "r", "book": "o", "bookOs": "o", "track": "b"}.get(r.get("tk"), "n")
+
+    int_cols = [("动作", "task", 0), ("设备 ID", "dev", 0), ("型号", "model", 0), ("描述", "descr", 0), ("Cal vendor", "vendor", 0),
+                ("到期", "due", 0), ("相对到期", "rel", 0), ("送校日期", "sent", 0), ("备注", "comments", 0),
+                ("SN", "sn", 1), ("海外", "oversea", 1), ("上次校准", "cdate", 1), ("已送(天)", "sent_days", 1), ("MAT", "mat", 1),
+                ("Station", "station", 1), ("Support cards", "cards", 1), ("2027省钱", "saving", 1), ("Projection", "projection", 1), ("EOL", "eol", 1)]
+    sched = "".join(f"<tr><td>{wk:%Y-%m-%d}</td><td>{w['dom']}</td><td>{w['os']}</td><td>{esc(', '.join(w['ids']))}</td></tr>"
+                    for wk, w in summary["schedule"])
+    qual = "".join(f"<li>{esc(t)}</li>" for t in [
+        f"Active 栏为空 {len(quality['active_blank'])} 条（{', '.join(quality['active_blank']) or '无'}），未计入统计",
+        f"缺到期日 {len(quality['missing_due'])} 条（{', '.join(quality['missing_due']) or '无'}）",
+        f"缺设备 ID {quality['missing_id']} 条；重复 ID {len(quality['dup_id'])} 个（{', '.join(quality['dup_id']) or '无'}）",
+        f"日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）",
+        f"送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）",
+    ])
+
+    def det(did, title_, count, body):
+        return f"<details id='{did}'><summary><span>{esc(title_)}</span><b>{count}</b></summary>{body}</details>"
+
+    details = "".join([
+        det("d-int", "内部设备待办", len(internal),
+            "<div class='tools'><span id='chip'></span><button class='link' onclick='cols()' id='colbtn'>显示全部列</button>"
+            "<button class='link' onclick='csv()'>导出 CSV</button></div>" + table(internal, int_cols, sec_int, "t-int")),
+        det("d-onsite", "现场校准排班", len(onsite), table(onsite, [("状态", "sec", 0), ("谁", "who", 0), ("时间", "when", 0), ("客户", "customer", 0),
+            ("省份", "province", 0), ("板卡类型 × 数量", "boards", 0), ("OSS", "oss", 0), ("备注", "memo", 0)],
+            lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
+        det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("状态", "status", 0),
+            ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
+        det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
+            ("开始", "start", 0), ("结束", "end", 0), ("原因", "reason", 0), ("备注", "note", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
+        det("d-sched", f"未来 {horizon} 天送校排期", f"{len(summary['schedule'])} 周",
+            "<div class='scroll'><table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead>"
+            f"<tbody>{sched}</tbody></table></div>" + ("" if sched else "<p class='empty'>未来没有需要送校的设备。</p>")),
+        det("d-quality", "数据体检", q_issues, f"<ul class='q'>{qual}</ul>"),
+    ])
+    weekday = "一二三四五六日"[loc.weekday()]
+    doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CSC 校准看板</title>
+<style>
+:root{{--bg:#f5f5f7;--card:#fff;--ink:#1d1d1f;--ink2:#6e6e73;--sep:rgba(60,60,67,.14);--fill:rgba(120,120,128,.08);
+--blue:#0071e3;--r:#ff3b30;--o:#ff9500;--g:#34c759;--b:#007aff;--n:#c7c7cc;color-scheme:light dark}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#000;--card:#1c1c1e;--ink:#f5f5f7;--ink2:#98989d;--sep:rgba(84,84,88,.5);
+--fill:rgba(120,120,128,.18);--blue:#2997ff;--r:#ff453a;--o:#ff9f0a;--g:#30d158;--b:#0a84ff;--n:#48484a}}}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.47 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif;
+-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}}
+main{{max-width:1080px;margin:0 auto;padding:56px 24px 96px}}
+button{{font:inherit;color:inherit;background:none;border:0;cursor:pointer}}
+:focus-visible{{outline:3px solid var(--blue);outline-offset:2px;border-radius:8px}}
+.eyebrow{{display:flex;justify-content:space-between;align-items:center;color:var(--ink2);font-size:14px;font-weight:500}}
+h1{{font-size:clamp(32px,5vw,48px);line-height:1.08;letter-spacing:-.015em;font-weight:700;margin:8px 0 12px}}
+.lede{{font-size:21px;line-height:1.38;color:var(--ink2);margin:0 0 40px;max-width:720px}}
+.link{{color:var(--blue);font-size:14px;padding:4px 0}}.link:hover{{text-decoration:underline}}
+.grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}}
+.card{{background:var(--card);border-radius:18px;padding:20px 20px 8px;box-shadow:0 1px 2px rgba(0,0,0,.04)}}
+.card h2{{font-size:13px;font-weight:600;color:var(--ink2);margin:0 0 6px;letter-spacing:.02em}}
+.row{{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;padding:8px 4px;border-top:1px solid var(--sep);text-align:left;border-radius:0}}
+.row:first-of-type{{border-top:0}}.row:hover{{background:var(--fill)}}
+.row .lbl{{flex:1;display:flex;flex-direction:column;font-size:16px}}.row small{{font-size:12px;color:var(--ink2)}}
+.row b{{font-size:22px;font-weight:600}}.row em{{font-style:normal;color:var(--n);font-size:20px}}
+.dot{{display:inline-block;width:9px;height:9px;border-radius:50%;flex:none;background:var(--n)}}
+.dot.r{{background:var(--r)}}.dot.o{{background:var(--o)}}.dot.g{{background:var(--g)}}.dot.b{{background:var(--b)}}
+.next{{padding:4px 4px 14px;border-bottom:1px solid var(--sep)}}.next span{{font-size:12px;color:var(--ink2)}}
+.next strong{{display:block;font-size:22px;font-weight:600;letter-spacing:-.01em;margin:2px 0}}.next p{{margin:0;font-size:14px}}.mute{{color:var(--ink2)}}
+.next+.row{{border-top:0}}
+.foot{{color:var(--ink2);font-size:13px;margin:14px 4px 0}}
+.more{{margin:64px 0 12px;display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap}}
+.more h2{{font-size:28px;letter-spacing:-.01em;margin:0}}
+input{{font:inherit;padding:8px 14px;border-radius:10px;border:0;background:var(--fill);color:var(--ink);width:280px}}
+details{{background:var(--card);border-radius:14px;margin:10px 0;overflow:hidden}}
+summary{{list-style:none;display:flex;align-items:center;gap:10px;padding:16px 20px;cursor:pointer;font-size:17px;font-weight:600}}
+summary::-webkit-details-marker{{display:none}}summary span{{flex:1}}summary b{{font-weight:500;color:var(--ink2)}}
+summary::after{{content:"›";color:var(--n);font-size:22px;transition:transform .2s}}details[open] summary::after{{transform:rotate(90deg)}}
+.tools{{display:flex;gap:20px;justify-content:flex-end;align-items:center;padding:0 20px 8px}}#chip{{margin-right:auto;font-size:13px;color:var(--ink2)}}
+.scroll{{overflow-x:auto;padding:0 8px 12px}}
+table{{border-collapse:collapse;width:100%;font-size:13px}}
+th{{text-align:left;font-weight:500;color:var(--ink2);padding:8px 12px;border-bottom:1px solid var(--sep);white-space:nowrap;position:sticky;top:0;background:var(--card)}}
+td{{padding:9px 12px;border-bottom:1px solid var(--sep);vertical-align:top}}tr:last-child td{{border-bottom:0}}
+td:first-child{{white-space:nowrap}}td .dot{{margin-right:8px}}tbody tr:hover{{background:var(--fill)}}
+table:not(.all) .x{{display:none}}
+.empty,.q{{color:var(--ink2);padding:0 20px 16px;margin:0}}.q li{{margin:4px 0 4px 18px}}
+@media (max-width:860px){{.grid{{grid-template-columns:1fr}}main{{padding-top:32px}}.lede{{font-size:18px}}input{{width:100%}}}}
+@media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
+</style>
+<main>
+<div class="eyebrow"><span>{loc.month}月{loc.day}日 星期{weekday} · {loc:%H:%M} 更新</span><button class="link" onclick="copySum()" id="cp">复制摘要</button></div>
+<h1>{esc(title)}</h1>
+<p class="lede">{esc(''.join(lede))}</p>
+<div class="grid">
+<section class="card"><h2>设备维护</h2>{dev_card}<p class="foot">共 {summary['active']} 台在管设备 · <button class="link" onclick="go('d-sched','')">{horizon} 天送校排期</button></p></section>
+<section class="card"><h2>现场校准</h2>{site_card}</section>
+<section class="card"><h2>业务</h2>{biz_card}<p class="foot"><button class="link" onclick="go('d-quality','')">数据体检：{q_issues} 项待修正</button></p></section>
+</div>
+<div class="more"><h2>明细</h2><input id="q" type="search" placeholder="搜索 SN、设备 ID、客户、vendor" oninput="f()" aria-label="搜索明细"></div>
+{details}
+</main>
+<script>
+let tf='';const names={{sendNow:'立即送检',chase:'超期未回','book,bookOs':'临期',track:'在途'}};
 function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>{{const t=r.dataset.task||'';
-const okTask=!tf||!t||t==='matrix'||tf.split(',').includes(t);
-r.style.display=okTask&&r.innerText.toLowerCase().includes(q)?'':'none'}})}}
-function go(id,t){{tf=t;f();const e=document.getElementById(id);tg(e,true);e.scrollIntoView({{behavior:'smooth'}});
-e.style.background='#ffffaa';setTimeout(()=>e.style.background='',1500);
-document.getElementById('msg').textContent=t?'已筛选，再次点击「在管设备」可清除':''}}
-function csv(){{const t=document.getElementById('sec-int').nextElementSibling;
-const rows=[...t.querySelectorAll('tr')].filter(r=>r.style.display!=='none').map(r=>[...r.children].map(c=>'"'+c.innerText.replace(/"/g,'""')+'"').join(','));
+const ok=!tf||!t||tf.split(',').includes(t);r.hidden=!(ok&&r.textContent.toLowerCase().includes(q))}});
+if(q)document.querySelectorAll('details').forEach(d=>d.open=!!d.querySelector('tbody tr:not([hidden])'));
+document.getElementById('chip').innerHTML=tf?'只看：'+names[tf]+' · <button class="link" onclick="go(\\'d-int\\',\\'\\')">显示全部</button>':''}}
+function go(id,t){{tf=t;const d=document.getElementById(id);d.open=true;f();d.scrollIntoView({{behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'}})}}
+function cols(){{const t=document.getElementById('t-int');t.classList.toggle('all');
+document.getElementById('colbtn').textContent=t.classList.contains('all')?'收起次要列':'显示全部列'}}
+function csv(){{const rows=[...document.querySelectorAll('#t-int tr')].filter(r=>!r.hidden).map(r=>[...r.children].map(c=>'"'+c.textContent.replace(/"/g,'""')+'"').join(','));
 const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+rows.join('\\r\\n')],{{type:'text/csv'}}));
-a.download='internal-devices-{now.astimezone():%Y%m%d}.csv';a.click()}}
-function copySum(){{const s={json.dumps(share, ensure_ascii=False)};const m=document.getElementById('msg');
-const ok=()=>m.textContent='已复制';
-if(navigator.clipboard)navigator.clipboard.writeText(s).then(ok,()=>{{prompt('复制摘要',s)}});else prompt('复制摘要',s)}}</script></html>"""
+a.download='internal-devices-{loc:%Y%m%d}.csv';a.click()}}
+function copySum(){{const s={json.dumps(share, ensure_ascii=False)};const b=document.getElementById('cp');
+const ok=()=>{{b.textContent='已复制';setTimeout(()=>b.textContent='复制摘要',1500)}};
+if(navigator.clipboard)navigator.clipboard.writeText(s).then(ok,()=>prompt('复制摘要',s));else prompt('复制摘要',s)}}
+</script></html>"""
     path.write_text(doc, encoding="utf-8")
 
 
