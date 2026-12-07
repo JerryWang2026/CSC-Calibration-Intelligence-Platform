@@ -64,6 +64,7 @@ JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_
 """
 
 ONSITE_SQL = INTERNAL_SQL.replace("'standards_list'", "'onsite_record'").replace("'standards:%%'", "'onsite:%%'")
+DEACTIVE_SQL = INTERNAL_SQL.replace("'standards:%%'", "'deactive:%%'")
 ONSITE_SECTIONS = {"progress": (0, "进行中"), "confirmed": (1, "已确认排期"), "waiting": (2, "待排期"), "potential": (3, "潜在需求")}
 
 
@@ -117,6 +118,35 @@ def classify(c: dict, today: date, window: int, domestic_days: int = 15):
     return key, due, sent, oversea
 
 
+DEVICE_FIELDS = [("型号", "Model"), ("描述", "Description"), ("SN", "SN"), ("类型", "Type"), ("上次校准", "Cal Date"),
+                 ("周期(月)", "CI"), ("到期", "Due"), ("送校日期", "Send Date"), ("Cal vendor", "Cal Vendor"),
+                 ("海外 vendor", "Oversea Vendor"), ("Station", "Station_at"), ("MAT", "MAT Status"), ("EOL", "EOL"), ("备注", "Comments")]
+
+
+def device_card(c: dict, status: str, today: date, window: int, domestic_days: int) -> dict:
+    """One searchable record per Standards List row, whatever its status."""
+    key, due, _, _ = classify(c, today, window, domestic_days)
+    if status.lower() != "active":
+        sev, label, due = "n", f"已停用 · {status}" if status else "状态未填", None if status else due
+    elif key:
+        sev = {"sendNow": "r", "chase": "r", "book": "o", "bookOs": "o", "track": "b"}[key]
+        label = TASKS[key][1]
+    elif due is None:
+        sev, label = "n", "缺到期日"
+    else:
+        sev, label = "g", "正常"
+    if due is not None:
+        label += f" · 逾期 {(today - due).days} 天" if due < today else f" · 剩 {(due - today).days} 天"
+    fields = []
+    for name, col in DEVICE_FIELDS:
+        v = L.clean(c.get(col))
+        if col in ("Cal Date", "Due", "Send Date", "MAT Status") and to_day(v):
+            v = str(to_day(v))
+        if v and v != "00:00:00":
+            fields.append([name, v])
+    return {"id": L.clean(c.get("ID")), "sev": sev, "state": label, "f": fields}
+
+
 def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
     now = datetime.now(timezone.utc)
     today = date.today()
@@ -135,9 +165,11 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
         quality = {"active_blank": [], "missing_due": [], "missing_id": 0, "dup_id": [], "bad_date": [], "sent_no_due": [], "sent_future": []}
         weeks: dict = {}
         seen: dict = {}
+        devices: list = []
         for (c,) in cur.fetchall():
             dev = L.clean(c.get("ID"))
             status = L.clean(c.get("Active or Deactive"))
+            devices.append(device_card(c, status, today, window, domestic_days))
             if not status:
                 quality["active_blank"].append(dev)  # status not filled in the sheet: not counted, reported for follow-up
                 continue
@@ -184,6 +216,12 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
         internal.sort(key=lambda r: (r["level"], r["due"] is None, r["due"] or date.max))
         quality["dup_id"] = sorted(k for k, n in seen.items() if n > 1)
         summary["schedule"] = sorted(weeks.items())
+        active_ids = {d["id"] for d in devices}
+        cur.execute(DEACTIVE_SQL)
+        for (c,) in cur.fetchall():
+            if L.clean(c.get("ID")) not in active_ids:
+                devices.append(device_card(c, L.clean(c.get("Active or Deactive")) or "Deactive", today, window, domestic_days))
+        summary["devices"] = sorted(devices, key=lambda d: d["id"])
         cur.execute("SELECT booking_class, pn, down_ratio, downtime_start, downtime_end, reason, note, standards_info "
                     "FROM matrix_status WHERE ingestion_run_id = (SELECT max(ingestion_run_id) FROM matrix_status) "
                     "ORDER BY is_down DESC, down_ratio DESC NULLS LAST, downtime_end NULLS LAST, row_number")
@@ -363,6 +401,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         det("d-quality", "数据体检", q_issues, f"<ul class='q'>{qual}</ul>"),
     ])
     weekday = "一二三四五六日"[loc.weekday()]
+    devjson = json.dumps(summary.get("devices", []), ensure_ascii=False).replace("</", "<\\/")
     doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CSC 校准看板</title>
 <style>
@@ -409,12 +448,20 @@ td:first-child{{white-space:nowrap}}td .dot{{margin-right:8px}}tbody tr:hover{{b
 table:not(.all) .x{{display:none}}
 .empty,.q{{color:var(--ink2);padding:0 20px 16px;margin:0}}.q li{{margin:4px 0 4px 18px}}
 @media (max-width:860px){{.grid{{grid-template-columns:1fr}}main{{padding-top:32px}}.lede{{font-size:18px}}input{{width:100%}}}}
+.find{{margin:-16px 0 32px}}.find input{{width:100%;max-width:560px;padding:12px 16px;font-size:17px;border-radius:12px;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.06)}}
+#dres{{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px;margin-top:16px}}#dres:empty{{display:none}}
+.dev{{background:var(--card);border-radius:18px;padding:18px 20px}}.dev h3{{margin:0;font-size:22px;letter-spacing:-.01em}}
+.dev .st{{display:flex;align-items:center;gap:8px;font-size:14px;margin:4px 0 12px}}
+.dev dl{{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0;font-size:13px}}.dev dt{{color:var(--ink2)}}.dev dd{{margin:0;word-break:break-word}}
+.hint{{color:var(--ink2);font-size:14px;padding:4px 2px}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
 <main>
 <div class="eyebrow"><span>{loc.month}月{loc.day}日 星期{weekday} · {loc:%H:%M} 更新</span><button class="link" onclick="copySum()" id="cp">复制摘要</button></div>
 <h1>{esc(title)}</h1>
 <p class="lede">{esc(''.join(lede))}</p>
+<div class="find"><input id="dq" type="search" placeholder="查找仪表：输入设备 ID、SN 或型号（按 / 聚焦）" oninput="find()" aria-label="按设备 ID 查找仪表" autocomplete="off">
+<div id="dres" aria-live="polite"></div></div>
 <div class="grid">
 <section class="card"><h2>设备维护</h2>{dev_card}<p class="foot">共 {summary['active']} 台在管设备 · <button class="link" onclick="go('d-sched','')">{horizon} 天送校排期</button></p></section>
 <section class="card"><h2>现场校准</h2>{site_card}</section>
@@ -424,6 +471,17 @@ table:not(.all) .x{{display:none}}
 {details}
 </main>
 <script>
+const DEV={devjson};
+function find(){{const q=document.getElementById('dq').value.trim().toLowerCase(),out=document.getElementById('dres');out.textContent='';if(!q)return;
+const id=DEV.filter(d=>d.id.toLowerCase()===q),part=DEV.filter(d=>d.id.toLowerCase()!==q&&(d.id+' '+d.f.map(x=>x[1]).join(' ')).toLowerCase().includes(q));
+const hits=id.concat(part.sort((a,b)=>a.id.toLowerCase().includes(q)?-1:b.id.toLowerCase().includes(q)?1:0));
+if(!hits.length){{const p=document.createElement('p');p.className='hint';p.textContent='没有找到 “'+q+'”。Standards List 里没有这个 ID、SN 或型号。';out.append(p);return}}
+hits.slice(0,12).forEach(d=>{{const c=document.createElement('article');c.className='dev';const h=document.createElement('h3');h.textContent=d.id||'（无 ID）';
+const s=document.createElement('div');s.className='st';const i=document.createElement('i');i.className='dot '+d.sev;s.append(i,d.state);
+const dl=document.createElement('dl');d.f.forEach(([k,v])=>{{const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=k;dd.textContent=v;dl.append(dt,dd)}});
+c.append(h,s,dl);out.append(c)}});
+if(hits.length>12){{const p=document.createElement('p');p.className='hint';p.textContent='还有 '+(hits.length-12)+' 台匹配，请输入更完整的 ID。';out.append(p)}}}}
+addEventListener('keydown',e=>{{if(e.key==='/'&&document.activeElement.tagName!=='INPUT'){{e.preventDefault();document.getElementById('dq').focus()}}}});
 let tf='';const names={{sendNow:'立即送检',chase:'超期未回','book,bookOs':'临期',track:'在途'}};
 function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>{{const t=r.dataset.task||'';

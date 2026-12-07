@@ -3,6 +3,7 @@
   python scripts/collect_standards.py [--xlsx FILE]
 Confirmed: ID<->SN mapping comes from the 'Standards List' sheet (Sheet1 is only borrow events and is not used here).
 The 'Calibration Date' sheet adds calibration records for known IDs.
+'DeactiveOfStandardsList' rows are stored raw (locator deactive:<ID>) for the dashboard's device search only.
 """
 import argparse
 import json
@@ -82,6 +83,18 @@ def ingest(conn, xlsx: Path, fp: str):
                                 "VALUES(%s,%s,%s,%s,%s)", (asset, ver, to_date(r[2]), int(float(ci)) if ci else None, to_date(r[4])))
             except Exception as e:
                 run.error(e, f"caldate:{dev}")
+
+        # retired devices live on their own sheet; kept raw only so they are searchable but never counted as in service
+        for row, _ in sheet_rows(wb, "DeactiveOfStandardsList"):
+            dev = L.clean(row.get("ID"))
+            if not dev:
+                continue
+            run.stats["records"] += 1
+            try:
+                with conn.transaction(), conn.cursor() as cur:
+                    run.version(cur, f"deactive:{dev}", row)
+            except Exception as e:
+                run.error(e, f"deactive:{dev}")
         wb.close()
     return run.finish()
 
