@@ -8,6 +8,7 @@ Default rules (placeholder until the rule engine exists; window is NOT yet confi
 import argparse
 import html
 import json
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -17,10 +18,24 @@ import collectlib as L  # noqa: E402
 
 SHANGHAI_ORG = "CSC"  # Shanghai rows carry Org=CSC in the APEX export (inferred from SO 5816163; the live fetch also filters Location=SHANGHAI)
 
+MODEL_RE = re.compile(r"\b(PXIE?|PXI|PCIE?|USB|SCXI|SCB|TB|cDAQ|cRIO|NI)[- ]?(\d{3,5}[A-Z]?)\b", re.I)
+
+
+def board_model(desc: str | None) -> str:
+    """'CCA,PXIE-4112 DUAL OUTPUT…' -> 'PXIe-4112'; falls back to the description."""
+    if not desc:
+        return ""
+    m = MODEL_RE.search(desc.replace("NI PXI", "PXI"))
+    if not m:
+        return desc
+    fam = m.group(1).upper().replace("PXIE", "PXIe").replace("PCIE", "PCIe").replace("CDAQ", "cDAQ").replace("CRIO", "cRIO")
+    return f"{fam}-{m.group(2).upper()}"
+
+
 CUSTOMER_SQL = """
 SELECT DISTINCT ON (o.task_id)
        sl.key_kind, sl.source_task_key, sn.id_value AS sn, p.attributes->>'Part Number' AS pn,
-       o.service_status, o.dtg_days, o.dock_date, o.observed_at
+              p.attributes->>'PN Desc' AS pdesc, p.attributes->>'Customer' AS cust, o.service_status, o.dtg_days, o.dock_date, o.observed_at
 FROM customer_task_observation o
 JOIN customer_task_presence pr ON pr.task_id = o.task_id AND pr.source_record_version_id = o.source_record_version_id
   AND pr.ingestion_run_id = (SELECT max(r.id) FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id
@@ -108,10 +123,10 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
     cust = []
     with conn.cursor() as cur:
         cur.execute(CUSTOMER_SQL, (SHANGHAI_ORG,))
-        for kind, key, sn, pn, status, dtg, dock, obs in cur.fetchall():
+        for kind, key, sn, pn, pdesc, customer, status, dtg, dock, obs in cur.fetchall():
             due = obs + timedelta(days=float(dtg)) if dtg is not None else None
             state = "unknown" if due is None else "overdue" if due < now else "open"
-            cust.append(dict(key=f"{kind}:{key}", sn=sn, pn=pn, status=status, dtg=dtg, dock=dock, due=due, state=state))
+            cust.append(dict(key=f"{kind}:{key}", sn=sn, pn=pn, model=board_model(pdesc), customer=customer or "", status=status, dtg=dtg, dock=dock, due=due, state=state))
         cust.sort(key=lambda r: (r["due"] is None, r["due"]))
         # only items that need action: overdue or due within the window (plus undeterminable ones)
         cust = [r for r in cust if r["due"] is None or r["due"] <= now + timedelta(days=window)]
@@ -184,9 +199,9 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     wb = Workbook()
     ws = wb.active
     ws.title = "Customer tasks"
-    ws.append(["Task key", "SN", "Part number", "Status", "DTG (days)", "Dock date", "Due (obs+DTG)", "State"])
+    ws.append(["Task key", "Model", "SN", "Part number", "Customer", "Status", "DTG (days)", "Dock date", "Due (obs+DTG)", "State"])
     for r in cust:
-        ws.append([r["key"], r["sn"], r["pn"], r["status"], float(r["dtg"]) if r["dtg"] is not None else None, r["dock"],
+        ws.append([r["key"], r["model"], r["sn"], r["pn"], r["customer"], r["status"], float(r["dtg"]) if r["dtg"] is not None else None, r["dock"],
                    r["due"].astimezone().replace(tzinfo=None) if r["due"] else None, r["state"]])
     ws2 = wb.create_sheet("Internal devices")
     ws2.append(["Task", "Device ID", "SN", "Model", "Description", "Type", "Cal vendor", "Oversea vendor", "Last cal date", "Interval (mo)",
@@ -290,7 +305,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         row("n", "待排期", on_cnt["待排期"] + on_cnt["潜在需求"], "d-onsite", "", f"{nodate} 条未填日期" if nodate else ""),
     ])
     biz_card = "".join([
-        row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "", f"逾期 {cust_over}"),
+        row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "",
+            " · ".join(filter(None, [", ".join(sorted({r["model"] for r in cust if r["model"]})[:4]), f"逾期 {cust_over}"]))),
         row("r" if ndown else "n", "Matrix 停机", ndown, "d-matrix", "", f"另有 {len(mdown) - ndown} 个部分停机" if len(mdown) > ndown else ""),
     ])
     q_issues = len(quality["active_blank"]) + len(quality["missing_due"]) + quality["missing_id"] + len(quality["dup_id"]) + len(quality["bad_date"]) + len(quality["sent_future"])
@@ -337,7 +353,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         det("d-onsite", "现场校准排班", len(onsite), table(onsite, [("状态", "sec", 0), ("谁", "who", 0), ("时间", "when", 0), ("客户", "customer", 0),
             ("省份", "province", 0), ("板卡类型 × 数量", "boards", 0), ("OSS", "oss", 0), ("备注", "memo", 0)],
             lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
-        det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("状态", "status", 0),
+        det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
             ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
         det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
             ("开始", "start", 0), ("结束", "end", 0), ("原因", "reason", 0), ("备注", "note", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
