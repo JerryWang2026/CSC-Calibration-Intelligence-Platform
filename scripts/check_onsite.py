@@ -198,8 +198,9 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         txt = f"{len(rows)} 台" + (f"（{fails} fail）" if fails else "")
         if not rows:
             steps.append(step("DUT 清单", miss, "空", f"{f.name} 里没有 SN", dut_dir))
-        elif planned and len(rows) != planned:
-            steps.append(step("DUT 清单", "warn" if ready else "wait", txt, f"DUT 清单 {len(rows)} 台，排班表登记 {planned} 台", dut_dir))
+        elif planned and planned not in (len(rows), len(rows) - fails):
+            # schedule count is the plan; the DUT list is what was actually calibrated, so this is info, not a problem
+            steps.append(step("DUT 清单", "ok", txt, f"{f.name}（排班计划 {planned} 台，实际以 DUT 清单为准）", dut_dir))
         else:
             steps.append(step("DUT 清单", "ok", txt, f.name, dut_dir))
 
