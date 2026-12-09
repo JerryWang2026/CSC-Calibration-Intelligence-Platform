@@ -223,7 +223,7 @@ def main() -> int:
     args = ap.parse_args()
     load_env()
     import collectlib as L
-    text = L.apex_csv(PAGE_URL, {"P12_LOCATION": "SHANGHAI"}) if args.fetch else args.csv.read_text(encoding="utf-8-sig")
+    text = L.apex_csv(PAGE_URL, {"P12_LOCATION": "SHANGHAI"}, saved_report="CSC Calibration") if args.fetch else args.csv.read_text(encoding="utf-8-sig")
     rows = list(csv.DictReader(io.StringIO(text.lstrip("\ufeff"))))
     if not rows or "SN" not in rows[0]:
         print("export has no rows or unexpected header; nothing ingested", file=sys.stderr)

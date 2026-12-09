@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,8 +55,19 @@ def onedrive_root() -> Path:
     raise RuntimeError("OneDrive folder not found (set OneDriveCommercial)")
 
 
-def apex_csv(page_url: str, filters: dict | None = None) -> str:
-    """Log in to APEX (read-only), optionally set page select filters, return the page's CSV export."""
+def latest_saved_report(labels: list[str], name: str) -> str | None:
+    """Newest '<name> YYYY[ ]MMDD' saved report, e.g. 'CSC Calibration 20260312' over '... 2023 1122'; ignores '... all'."""
+    best, key = None, ""
+    for t in labels:
+        m = re.fullmatch(rf"(?:\d+\.\s*)?{re.escape(name)}\s+(\d{{4}})\s*(\d{{4}})?", t.strip(), re.I)
+        if m and m.group(1) + (m.group(2) or "0000") >= key:
+            best, key = t, m.group(1) + (m.group(2) or "0000")
+    return best
+
+
+def apex_csv(page_url: str, filters: dict | None = None, saved_report: str | None = None) -> str:
+    """Log in to APEX (read-only), optionally set page select filters and the newest dated interactive-report
+    view named `saved_report`, return the page's CSV export."""
     user, pwd = os.environ.get("APEX_USER"), os.environ.get("APEX_PASS")
     if not user or not pwd:
         raise RuntimeError("APEX_USER / APEX_PASS not set")
@@ -81,6 +93,17 @@ def apex_csv(page_url: str, filters: dict | None = None) -> str:
                 page.select_option(f"#{item}", value)
                 page.get_by_role("button", name="Apply Filters").click()
                 page.wait_for_load_state("networkidle")
+            if saved_report:
+                sel = page.locator("select[id$='_saved_reports']").first
+                pick = latest_saved_report(sel.locator("option").all_inner_texts(), saved_report)
+                if not pick:
+                    raise RuntimeError(f"no saved report named '{saved_report} <date>'")
+                # the dropdown's shown text can disagree with the server-side view, so always switch away and back
+                other = next(t for t in sel.locator("option").all_inner_texts() if t.strip() != pick.strip())
+                for label in (other, pick):
+                    with page.expect_response(lambda r: "wwv_flow.ajax" in r.url):
+                        page.locator("select[id$='_saved_reports']").first.select_option(label=label)
+                    page.wait_for_load_state("networkidle")
             ids = {n: page.locator(f"input[name='{n}']").first.get_attribute("value")
                    for n in ("p_flow_id", "p_flow_step_id", "p_instance")}
             return page.evaluate(
