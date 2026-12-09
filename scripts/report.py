@@ -534,8 +534,8 @@ button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hove
 .notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
-<main>
-<div class="eyebrow"><span>{loc.month}月{loc.day}日 星期{weekday} · {loc:%H:%M} 更新</span><button class="link" onclick="copySum()" id="cp">复制摘要</button></div>
+<main data-gen="{loc:%Y%m%d%H%M%S}">
+<div class="eyebrow"><span>{loc.month}月{loc.day}日 星期{weekday} · {loc:%H:%M} 更新</span><span><a class="link" href="csc-refresh:run" onclick="rf()" id="rfb">刷新数据</a> · <button class="link" onclick="copySum()" id="cp">复制摘要</button></span></div>
 <h1>{esc(title)}</h1>
 <p class="lede">{esc(''.join(lede))}</p>
 <div class="find"><input id="dq" type="search" placeholder="查找仪表：输入设备 ID、SN 或型号（按 / 聚焦）" oninput="find()" aria-label="按设备 ID 查找仪表" autocomplete="off">
@@ -554,6 +554,15 @@ function op(el){{const p=el.dataset.p,t=document.getElementById('toast');
 const done=()=>{{t.textContent='已复制：'+p+'  —  Win+R 或资源管理器地址栏粘贴，回车打开';t.classList.add('on');clearTimeout(op.h);op.h=setTimeout(()=>t.classList.remove('on'),4000)}};
 const fb=()=>{{const a=document.createElement('textarea');a.value=p;document.body.append(a);a.select();document.execCommand('copy');a.remove();done()}};
 navigator.clipboard?navigator.clipboard.writeText(p).then(done,fb):fb()}}
+function say(m,ms){{const t=document.getElementById('toast');t.textContent=m;t.classList.add('on');clearTimeout(op.h);if(ms)op.h=setTimeout(()=>t.classList.remove('on'),ms)}}
+const GEN=document.querySelector('main').dataset.gen;
+function rf(){{sessionStorage.rf=JSON.stringify({{gen:GEN,t:Date.now()}});rfWait()}}
+function rfWait(){{const s=JSON.parse(sessionStorage.rf||'null');if(!s)return;
+if(s.gen!==GEN){{delete sessionStorage.rf;say('已刷新为最新数据',4000);return}}
+const min=(Date.now()-s.t)/60000;
+if(min>15){{delete sessionStorage.rf;say('15 分钟内没有新数据：检查 .local\\\\logs 里最新的日志；首次使用需先运行 scripts\\\\install_refresh.ps1',0);return}}
+document.getElementById('rfb').textContent='刷新中…';say('正在后台刷新全部数据，约 3–5 分钟，完成后页面自动更新',0);setTimeout(()=>location.reload(),20000)}}
+rfWait();
 const DEV={devjson};
 function find(){{const q=document.getElementById('dq').value.trim().toLowerCase(),out=document.getElementById('dres');out.textContent='';if(!q)return;
 const id=DEV.filter(d=>d.id.toLowerCase()===q),part=DEV.filter(d=>d.id.toLowerCase()!==q&&(d.id+' '+d.f.map(x=>x[1]).join(' ')).toLowerCase().includes(q));
