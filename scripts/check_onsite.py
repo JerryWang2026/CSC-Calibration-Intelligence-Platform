@@ -68,6 +68,40 @@ def has_sn(sn: str, names_upper: list[str]) -> bool:
     return any(pat.search(n) for n in names_upper)
 
 
+LOOKALIKE = str.maketrans("OIL", "011")
+
+
+def tokens(names: list[str]) -> dict[str, str]:
+    """SN-like tokens in file names -> the first file name carrying them."""
+    out = {}
+    for n in names:
+        for t in re.findall(r"[0-9A-Z]{4,}", Path(n).stem.upper()):
+            out.setdefault(t, n)
+    return out
+
+
+def diagnose(sn: str, cert_names: list[str], folder: Path) -> str:
+    """Why a DUT SN has no certificate in 05 Cal cert: typo, misfiled, near match, or simply absent."""
+    import difflib
+    u = sn.upper()
+    toks = tokens(cert_names)
+    for t, n in toks.items():
+        if t != u and len(t) == len(u) and t.translate(LOOKALIKE) == u.translate(LOOKALIKE):
+            diff = ", ".join(f"第{i + 1}位 {a}→{b}" for i, (a, b) in enumerate(zip(u, t)) if a != b)
+            return f"证书在，文件名是 {t}（{diff}，字母 O/I 与数字 0/1 混淆）。改正 DUT 清单的 SN 即可：{n}"
+    cert_dir = folder / "05 Cal cert"
+    for dp, _, fs in os.walk(folder):
+        if Path(dp).is_relative_to(cert_dir):
+            continue
+        hit = next((f for f in fs if has_sn(u, [f.upper()])), None)
+        if hit:
+            return f"证书放错位置：在 {Path(dp).relative_to(folder)}\\{hit}，没有放进 05 Cal cert"
+    near = difflib.get_close_matches(u, list(toks), n=1, cutoff=0.75)
+    if near:
+        return f"没有完全匹配；最接近的是 {near[0]}（{toks[near[0]]}），请核对 SN 是否抄错"
+    return "05 Cal cert 里没有相近的文件名，证书可能还没出或没上传"
+
+
 def sheet_table(ws) -> tuple[set[str], list[dict]]:
     """(OSS numbers in the sheet's 'Document ID', SN rows under the 'No. | Model | SN | Status' header)."""
     ids, rows, cols = set(), [], None
@@ -75,9 +109,8 @@ def sheet_table(ws) -> tuple[set[str], list[dict]]:
         cells = [L.clean(x) for x in r]
         low = [c.lower() for c in cells]
         if cols is None:
-            for c in cells:
-                if c.lower().startswith("document id"):
-                    ids.update(re.findall(r"1\d{5}", c.replace(" ", "")))
+            if any(c.lower().startswith("document id") for c in cells):  # value may sit in the next cell
+                ids.update(re.findall(r"1\d{5}", " ".join(cells).replace(" ", "")))
             sn_i = next((i for i, c in enumerate(low) if c in ("sn", "serial number")), None)
             no_i = next((i for i, c in enumerate(low) if c in ("no.", "no", "#")), None)
             if sn_i is not None and no_i is not None:
@@ -118,8 +151,8 @@ def dut_file(folder: Path) -> Path | None:
     return (daily or [f for f in xs if "failure" not in f.name.lower()] or [None])[0]
 
 
-def step(name, status, text, msg="", path=None):
-    return {"name": name, "status": status, "text": text, "msg": msg, "path": str(path) if path else ""}
+def step(name, status, text, msg="", path=None, items=None):
+    return {"name": name, "status": status, "text": text, "msg": msg, "path": str(path) if path else "", "items": items or []}
 
 
 def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planned: dict,
@@ -151,7 +184,7 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         steps.append(step("DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report", dut_dir))
     else:
         st = f.stat()
-        key, fp = f"{f}|{','.join(nums)}", f"{st.st_size}:{st.st_mtime_ns}"
+        key, fp = f"{f}|{','.join(nums)}", f"v3:{st.st_size}:{st.st_mtime_ns}"  # bump v<n> when the parser changes
         if cache.get(key, {}).get("fp") == fp:
             rows = cache[key]["rows"]
         else:
@@ -171,18 +204,24 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
             steps.append(step("DUT 清单", "ok", txt, f.name, dut_dir))
 
     cert_dir = folder / "05 Cal cert"
-    certs = [n.upper() for n in files_under(cert_dir)]
+    cert_files = files_under(cert_dir)
+    certs = [n.upper() for n in cert_files]
     if rows:
-        lack = [r for r in rows if not has_sn(r["sn"], certs)]
-        have = len(rows) - len(lack)
+        need = [r for r in rows if "fail" not in r["status"].lower()]  # fail boards get no certificate by design
+        skipped = len(rows) - len(need)
+        lack = [r for r in need if not has_sn(r["sn"], certs)]
+        txt = f"{len(need) - len(lack)}/{len(need)}" + (f" · {skipped} fail 不出证" if skipped else "")
         if not lack:
-            steps.append(step("证书", "ok", f"{have}/{len(rows)}", "", cert_dir))
+            steps.append(step("证书", "ok", txt, "", cert_dir))
         else:
-            hard = [r for r in lack if "fail" not in r["status"].lower()]
-            names = [r["sn"] + ("(fail)" if r not in hard else "") for r in lack]
-            status = ("fail" if hard else "warn") if ready else "wait"
-            steps.append(step("证书", status, f"{have}/{len(rows)}",
-                              f"缺证书 {len(lack)} 台：{', '.join(names[:12])}{' …' if len(names) > 12 else ''}", cert_dir))
+            items = [{"sn": r["sn"], "model": r["model"], "why": diagnose(r["sn"], cert_files, folder)} for r in lack]
+            typo = {r["sn"].upper().translate(LOOKALIKE) for r in lack}
+            extra = sorted({t for t in re.findall(r"_([0-9A-Z]{5,})_", "|".join(certs))
+                            if t.translate(LOOKALIKE) not in typo and not any(has_sn(r["sn"], [f"_{t}_"]) for r in rows)})
+            if extra:
+                items.append({"sn": "", "model": "", "why": f"另有 {len(extra)} 个证书的 SN 不在 DUT 清单里：{', '.join(extra[:12])}"
+                              f"{' …' if len(extra) > 12 else ''}——DUT 清单可能没更新或填错"})
+            steps.append(step("证书", miss, txt, f"PASS 板卡缺证书 {len(lack)} 台", cert_dir, items))
     else:
         steps.append(step("证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空", cert_dir))
 
@@ -192,10 +231,11 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
                           "Records Management 里还没有这个 OSS 文件夹", archive.get("_root")))
     else:
         a_names = {n.upper() for n in files_under(arch / "05 Cal cert")}
-        gap = [n for n in certs if n not in a_names]
+        gap = [n for n in cert_files if n.upper() not in a_names]
         if gap:
             steps.append(step("SharePoint 归档", "fail" if ready else "wait", f"差 {len(gap)}",
-                              f"SharePoint 比服务器少 {len(gap)} 个证书文件", arch / "05 Cal cert"))
+                              f"SharePoint 比服务器少 {len(gap)} 个证书文件", arch / "05 Cal cert",
+                              [{"sn": "", "model": "", "why": n} for n in sorted(gap)]))
         else:
             steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name, arch))
     return {**base, "steps": steps, "planned": planned, "folder": folder.name}

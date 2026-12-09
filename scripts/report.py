@@ -406,31 +406,42 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "准备中"}
     sevc = {"ok": "g", "warn": "o", "fail": "r", "wait": "n"}
 
-    def uri(p):
-        return esc(PureWindowsPath(p).as_uri()) if p else ""
+    def unc(p):
+        return esc(str(PureWindowsPath(p))) if p else ""
 
     def chip(s):
         inner = (f"<i>{mark[s['status']]}</i><span>{esc(s['name'])}</span><small>{esc(s['text'])}</small>")
         tip = esc(s["msg"] or s["text"])
         if s.get("path"):
-            return f"<li class='s {sevc[s['status']]}'><a href='{uri(s['path'])}' target='_blank' title='打开文件夹：{tip}'>{inner}</a></li>"
+            return (f"<li class='s {sevc[s['status']]}'><button type='button' data-p='{unc(s['path'])}' onclick='op(this)' "
+                    f"title='复制路径：{unc(s['path'])}'>{inner}</button></li>")
         return f"<li class='s {sevc[s['status']]}' title='{tip}'>{inner}</li>"
+
+    def why_item(i):
+        sn = f"<code>{esc(i['sn'])}</code>" if i["sn"] else ""
+        model = f"<span class='mute'>{esc(i['model'])}</span>" if i["model"] else ""
+        return f"<li>{sn}{model}{esc(i['why'])}</li>"
+
+    def note(s):
+        items = "".join(why_item(i) for i in s.get("items") or [])
+        return f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}" + (f"<ul class='why'>{items}</ul>" if items else "") + "</li>"
 
     def check_item(c):
         steps = "".join(chip(s) for s in c["steps"])
-        notes = "".join(f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}</li>" for s in c["steps"] if s["status"] in ("fail", "warn") and s["msg"])
+        notes = "".join(note(s) for s in c["steps"] if s["status"] in ("fail", "warn") and s["msg"])
         when = short(" ~ ".join(filter(None, [c.get("start"), c.get("end")])))
         v = verdict[c["status"]]
         if c["status"] == "wait":
             v += f" · {c['ready_on'][5:]} 起检查" if c.get("ready_on") else " · 未填结束日期"
-        v_html = (f"<a class='v {sevc[c['status']]}' href='{uri(c['path'])}' target='_blank' title='打开服务器文件夹'>{v} ›</a>"
+        v_html = (f"<button type='button' class='v {sevc[c['status']]}' data-p='{unc(c['path'])}' onclick='op(this)' "
+                  f"title='复制路径：{unc(c['path'])}'>{v} ›</button>"
                   if c.get("path") else f"<em class='v {sevc[c['status']]}'>{v}</em>")
         return (f"<article class='ck'><header><i class='dot {sevc[c['status']]}'></i><strong>{esc(c['customer'])}</strong>"
                 f"<span class='mute'>{esc(' · '.join(filter(None, [c.get('who'), when, c['oss']])))}</span>{v_html}</header>"
                 f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}</article>")
 
     check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → DUT 清单 → 证书齐全 → SharePoint 归档。"
-                  "结束 5 天后仍缺的才提醒，之前算准备中。点状态或步骤直接打开对应文件夹。</p>"
+                  "结束 5 天后仍缺的才提醒，之前算准备中；fail 的板卡不出证书，不算缺。点状态或步骤会复制文件夹路径，Win+R 粘贴回车即可打开。</p>"
                   + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
 
@@ -514,8 +525,12 @@ table:not(.all) .x{{display:none}}
 .s.g i{{background:var(--g)}}.s.o i{{background:var(--o)}}.s.r i{{background:var(--r)}}
 .s.r{{background:color-mix(in srgb,var(--r) 12%,transparent)}}.s.o{{background:color-mix(in srgb,var(--o) 14%,transparent)}}
 .s small{{color:var(--ink2);font-size:12px}}
-.s a{{display:flex;align-items:center;gap:6px;color:inherit;text-decoration:none}}.s:has(a):hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
-a.v{{text-decoration:none}}a.v:hover{{text-decoration:underline}}
+.s button{{all:unset;display:flex;align-items:center;gap:6px;cursor:pointer;border-radius:999px}}.s:has(button):hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
+button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hover{{text-decoration:underline}}
+.s button:focus-visible,button.v:focus-visible{{outline:2px solid var(--b);outline-offset:3px}}
+.why{{list-style:none;margin:4px 0 6px;padding:0 0 0 14px;border-left:2px solid var(--sep);color:var(--ink2)}}.why li{{margin:2px 0}}
+.why code{{font:600 12px ui-monospace,Consolas,monospace;color:var(--ink);margin-right:8px}}.why .mute{{margin-right:8px}}
+#toast{{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);max-width:90vw;padding:10px 16px;border-radius:12px;background:rgba(29,29,31,.92);color:#fff;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s;word-break:break-all}}#toast.on{{opacity:1}}
 .notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
@@ -533,7 +548,12 @@ a.v{{text-decoration:none}}a.v:hover{{text-decoration:underline}}
 <div class="more"><h2>明细</h2><input id="q" type="search" placeholder="搜索 SN、设备 ID、客户、vendor" oninput="f()" aria-label="搜索明细"></div>
 {details}
 </main>
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
+function op(el){{const p=el.dataset.p,t=document.getElementById('toast');
+const done=()=>{{t.textContent='已复制：'+p+'  —  Win+R 或资源管理器地址栏粘贴，回车打开';t.classList.add('on');clearTimeout(op.h);op.h=setTimeout(()=>t.classList.remove('on'),4000)}};
+const fb=()=>{{const a=document.createElement('textarea');a.value=p;document.body.append(a);a.select();document.execCommand('copy');a.remove();done()}};
+navigator.clipboard?navigator.clipboard.writeText(p).then(done,fb):fb()}}
 const DEV={devjson};
 function find(){{const q=document.getElementById('dq').value.trim().toLowerCase(),out=document.getElementById('dres');out.textContent='';if(!q)return;
 const id=DEV.filter(d=>d.id.toLowerCase()===q),part=DEV.filter(d=>d.id.toLowerCase()!==q&&(d.id+' '+d.f.map(x=>x[1]).join(' ')).toLowerCase().includes(q));
