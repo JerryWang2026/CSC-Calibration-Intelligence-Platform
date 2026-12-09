@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 LOGIN_URL = "https://apex.natinst.com/apexp/f?p=NIAPEXMENU:101"
 PAGE_URL = "https://apex.natinst.com/apexp/f?p=123:12"
+REQUIRED_COLS = ("SO#", "Service Status", "DTG", "Dock Date")
 SOURCE_CODE = "customer_apex"
 NAMESPACE = "customer"
 
@@ -226,6 +227,10 @@ def main() -> int:
     rows = list(csv.DictReader(io.StringIO(text.lstrip("\ufeff"))))
     if not rows or "SN" not in rows[0]:
         print("export has no rows or unexpected header; nothing ingested", file=sys.stderr)
+        return 1
+    missing = [c for c in REQUIRED_COLS if c not in rows[0]]
+    if missing:  # APEX served a different saved report (e.g. all service orders, no DTG): don't overwrite good data
+        print(f"export layout changed, missing columns {missing}; nothing ingested", file=sys.stderr)
         return 1
     import psycopg
     with psycopg.connect() as conn:
