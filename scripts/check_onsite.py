@@ -1,0 +1,253 @@
+"""Onsite close-out checklist (read-only; follows the team's 'onsite checklist' draw.io flow).
+
+  python scripts/check_onsite.py [--fy 2027] [--dry]
+For every started job in the onsite record (completed + in progress):
+  1 OSS number     the onsite record row carries an OSS number
+  2 Server folder  a folder named ...OSS-<n>... exists under the onsite server
+  3 DUT list       '02 DUT equipment list' holds the Daily Report with the calibrated SNs
+  4 Cal certs      every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
+  5 SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same certs
+Results are stored per OSS as source records (data source 'onsite_check'); the report reads the latest run.
+Daily Report contents are cached by file size+mtime in .local/cache so unchanged workbooks are not re-read.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import collectlib as L  # noqa: E402
+from collect_matrix import copy_open_file  # noqa: E402
+from collect_onsite import current_fy  # noqa: E402
+
+SERVER_ROOT = r"\\cn-sha-mfgtest\csc\Calibration onsite activity\02 Non-Napa Cal Certs"
+ARCHIVE_GLOB = "*TM-GSGC Records Management - *"
+CACHE = L.ROOT / ".local" / "cache" / "dut_lists.json"
+RANK = {"ok": 0, "wait": 1, "warn": 2, "fail": 3}
+
+ONSITE_SQL = """
+WITH latest AS (
+    SELECT max(r.id) AS id FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id
+    WHERE s.code = 'onsite_record' AND r.status LIKE 'completed%%'
+      AND EXISTS (SELECT 1 FROM source_record_presence x WHERE x.ingestion_run_id = r.id)
+)
+SELECT v.content FROM source_record_presence p
+JOIN latest ON latest.id = p.ingestion_run_id
+JOIN raw_source_record rr ON rr.id = p.raw_source_record_id AND rr.source_locator LIKE %s
+JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_id = rr.id ORDER BY id DESC LIMIT 1) v ON true
+"""
+
+
+def oss_numbers(text: str) -> list[str]:
+    """'OSS-107269&107265' / 'OSS-107236 OSS-107237' -> ['107269', '107265']"""
+    return re.findall(r"(?<!\d)(1\d{5})(?!\d)", text or "") if "OSS" in (text or "").upper() else []
+
+
+def index_folders(root: Path) -> dict[str, Path]:
+    out = {}
+    if root.is_dir():
+        for d in root.iterdir():
+            if d.is_dir():
+                for n in oss_numbers(d.name):
+                    out.setdefault(n, d)
+    return out
+
+
+def files_under(d: Path) -> list[str]:
+    if not d.is_dir():
+        return []
+    return [f for _, _, fs in os.walk(d) for f in fs]
+
+
+def has_sn(sn: str, names_upper: list[str]) -> bool:
+    pat = re.compile(rf"(?<![0-9A-Z]){re.escape(sn.upper())}(?![0-9A-Z])")
+    return any(pat.search(n) for n in names_upper)
+
+
+def sheet_table(ws) -> tuple[set[str], list[dict]]:
+    """(OSS numbers in the sheet's 'Document ID', SN rows under the 'No. | Model | SN | Status' header)."""
+    ids, rows, cols = set(), [], None
+    for r in ws.iter_rows(values_only=True):
+        cells = [L.clean(x) for x in r]
+        low = [c.lower() for c in cells]
+        if cols is None:
+            for c in cells:
+                if c.lower().startswith("document id"):
+                    ids.update(re.findall(r"1\d{5}", c.replace(" ", "")))
+            sn_i = next((i for i, c in enumerate(low) if c in ("sn", "serial number")), None)
+            no_i = next((i for i, c in enumerate(low) if c in ("no.", "no", "#")), None)
+            if sn_i is not None and no_i is not None:
+                cols = (sn_i, next((i for i, c in enumerate(low) if c in ("model", "type")), None),
+                        next((i for i, c in enumerate(low) if c == "status"), None), no_i)
+            continue
+        no = cells[cols[3]] if cols[3] < len(cells) else ""
+        if not re.fullmatch(r"\d+(\.0)?", no):
+            continue  # page footers / blank rows between printed pages
+        get = lambda i: cells[i] if i is not None and i < len(cells) else ""  # noqa: E731
+        sn = get(cols[0])
+        if sn:
+            rows.append({"sn": sn[:-2] if sn.endswith(".0") else sn, "model": get(cols[1]), "status": get(cols[2])})
+    return ids, rows
+
+
+def read_dut(path: Path, nums: list[str]) -> list[dict]:
+    """SN rows of the sheet whose Document ID is this job's OSS; otherwise the largest filled sheet."""
+    import openpyxl
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / ("dut" + path.suffix)
+        copy_open_file(path, tmp)
+        wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
+        try:
+            tables = [sheet_table(ws) for ws in wb.worksheets if ws.title.strip().lower() not in ("sn list", "revision history", "how_to_fill")]
+        finally:
+            wb.close()
+    mine = [rows for ids, rows in tables if ids & set(nums) and rows]
+    return max(mine or [rows for _, rows in tables] or [[]], key=len)
+
+
+def dut_file(folder: Path) -> Path | None:
+    d = folder / "02 DUT equipment list"
+    if not d.is_dir():
+        return None
+    xs = [f for f in d.iterdir() if f.suffix.lower() in (".xlsx", ".xlsm") and not f.name.startswith("~$")]
+    daily = [f for f in xs if "daily report" in f.name.lower() or re.search(r"calibration report", f.name, re.I)]
+    return (daily or [f for f in xs if "failure" not in f.name.lower()] or [None])[0]
+
+
+def step(name, status, text, msg=""):
+    return {"name": name, "status": status, "text": text, "msg": msg}
+
+
+def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planned: dict) -> dict:
+    done = job["section"] == "completed"
+    miss = "fail" if done else "warn"  # an in-progress job may legitimately still be filling things in
+    planned = sum(v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
+    nums = oss_numbers(job.get("oss", ""))
+    steps = [step("OSS 编号", "ok", nums and "OSS-" + "/".join(nums) or "")]
+    if not nums:
+        steps[0] = step("OSS 编号", "fail", "缺", "排班表没有填写 OSS 编号")
+        return {"steps": steps, "planned": planned}
+    folder = next((server[n] for n in nums if n in server), None)
+    if folder is None:
+        steps.append(step("服务器文件夹", miss, "未建", f"服务器上没有 OSS-{nums[0]} 文件夹"))
+        return {"steps": steps, "planned": planned}
+    steps.append(step("服务器文件夹", "ok", "已建", folder.name))
+    planned = folder_planned.get(folder, planned)
+
+    f = dut_file(folder)
+    rows = []
+    if f is None:
+        steps.append(step("DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report"))
+    else:
+        st = f.stat()
+        key, fp = f"{f}|{','.join(nums)}", f"{st.st_size}:{st.st_mtime_ns}"
+        if cache.get(key, {}).get("fp") == fp:
+            rows = cache[key]["rows"]
+        else:
+            try:
+                rows = read_dut(f, nums)
+            except Exception as e:  # unreadable workbook is a finding, not a crash
+                steps.append(step("DUT 清单", "fail", "打不开", f"{f.name}: {e}"))
+                return {"steps": steps, "planned": planned, "folder": folder.name}
+            cache[key] = {"fp": fp, "rows": rows}
+        fails = sum("fail" in r["status"].lower() for r in rows)
+        txt = f"{len(rows)} 台" + (f"（{fails} fail）" if fails else "")
+        if not rows:
+            steps.append(step("DUT 清单", miss, "空", f"{f.name} 里没有 SN"))
+        elif planned and len(rows) != planned and done:
+            steps.append(step("DUT 清单", "warn", txt, f"DUT 清单 {len(rows)} 台，排班表登记 {planned} 台"))
+        else:
+            steps.append(step("DUT 清单", "ok", txt, f.name))
+
+    certs = [n.upper() for n in files_under(folder / "05 Cal cert")]
+    if rows:
+        lack = [r for r in rows if not has_sn(r["sn"], certs)]
+        have = len(rows) - len(lack)
+        if not lack:
+            steps.append(step("证书", "ok", f"{have}/{len(rows)}", ""))
+        else:
+            hard = [r for r in lack if "fail" not in r["status"].lower()]
+            names = [r["sn"] + ("(fail)" if r not in hard else "") for r in lack]
+            status = ("fail" if hard else "warn") if done else "wait"
+            steps.append(step("证书", status, f"{have}/{len(rows)}",
+                              f"缺证书 {len(lack)} 台：{', '.join(names[:12])}{' …' if len(names) > 12 else ''}"))
+    else:
+        steps.append(step("证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空"))
+
+    arch = next((archive[n] for n in nums if n in archive), None)
+    if arch is None:
+        steps.append(step("SharePoint 归档", "warn" if done else "wait", "未归档", "Records Management 里还没有这个 OSS 文件夹" if done else ""))
+    else:
+        a_names = {n.upper() for n in files_under(arch / "05 Cal cert")}
+        gap = [n for n in certs if n not in a_names]
+        if gap:
+            steps.append(step("SharePoint 归档", "fail" if done else "wait", f"差 {len(gap)}",
+                              f"SharePoint 比服务器少 {len(gap)} 个证书文件"))
+        else:
+            steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name))
+    return {"steps": steps, "planned": planned, "folder": folder.name}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fy", type=int, default=current_fy(date.today()))
+    ap.add_argument("--dry", action="store_true", help="print results, do not store")
+    a = ap.parse_args()
+    L.load_env()
+    server_root = Path(os.environ.get("ONSITE_SERVER_ROOT", SERVER_ROOT))
+    if not server_root.is_dir():
+        print(f"onsite server not reachable: {server_root}", file=sys.stderr)
+        return 1
+    server = index_folders(server_root)
+    archive = {}
+    for root in sorted(L.onedrive_root().glob(ARCHIVE_GLOB)):
+        archive.update(index_folders(root))
+    cache = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}
+    import psycopg
+    with psycopg.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(ONSITE_SQL, (f"onsite:FY{a.fy}:%",))
+            jobs = [c for (c,) in cur.fetchall() if c["section"] in ("completed", "progress")]
+        results = []
+        folder_planned = {}
+        for job in jobs:
+            d = next((server[n] for n in oss_numbers(job.get("oss", "")) if n in server), None)
+            if d is not None:
+                folder_planned[d] = folder_planned.get(d, 0) + sum(
+                    v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
+        for job in sorted(jobs, key=lambda j: j.get("start") or "9999"):
+            r = check_job(job, server, archive, cache, folder_planned)
+            same = next((x for x in results if r.get("folder") and x.get("folder") == r["folder"]), None)
+            if same:  # one folder covers several schedule rows (e.g. OSS-107269&107265): show it once
+                same["customer"] += " / " + job["customer"]
+                same["oss"] += " " + job.get("oss", "")
+                continue
+            worst = max((s["status"] for s in r["steps"]), key=RANK.get)
+            results.append({"oss": job.get("oss", ""), "customer": job["customer"], "who": job.get("who", ""),
+                            "section": job["section"], "start": job.get("start"), "end": job.get("end"), "status": worst, **r})
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        if a.dry:
+            for r in results:
+                print(r["status"].upper().ljust(4), r["customer"][:22].ljust(22), " | ".join(f"{s['name']}:{s['status']}:{s['text']}" for s in r["steps"]))
+            return 0
+        run = L.Run(conn, "onsite_check", "filesystem", "Onsite close-out checklist (server folder, DUT list, certs, SharePoint)",
+                    {"fy": a.fy, "server": str(server_root)})
+        for r in results:
+            key = r["oss"].split(" ")[0] or f"{r['customer']}|{r['start']}"
+            run.stats["records"] += 1
+            try:
+                with conn.transaction(), conn.cursor() as cur:
+                    run.version(cur, f"onsitecheck:FY{a.fy}:{key}", r)
+            except Exception as e:
+                run.error(e, key)
+        print(json.dumps(run.finish()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

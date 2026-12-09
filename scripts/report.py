@@ -64,6 +64,16 @@ JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_
 """
 
 ONSITE_SQL = INTERNAL_SQL.replace("'standards_list'", "'onsite_record'").replace("'standards:%%'", "'onsite:%%'")
+CHECK_SQL = INTERNAL_SQL.replace("'standards_list'", "'onsite_check'").replace("'standards:%%'", "'onsitecheck:%%'")
+CHECK_RANK = {"fail": 0, "warn": 1, "wait": 2, "ok": 3}
+
+
+def load_onsite_check(conn):
+    """Close-out checklist per on-site job (scripts/check_onsite.py), problems first."""
+    with conn.cursor() as cur:
+        cur.execute(CHECK_SQL)
+        rows = [c for (c,) in cur.fetchall()]
+    return sorted(rows, key=lambda c: (CHECK_RANK.get(c["status"], 9), c.get("end") or ""), reverse=False)
 DEACTIVE_SQL = INTERNAL_SQL.replace("'standards:%%'", "'deactive:%%'")
 ONSITE_SECTIONS = {"progress": (0, "进行中"), "confirmed": (1, "已确认排期"), "waiting": (2, "待排期"), "potential": (3, "潜在需求")}
 
@@ -288,6 +298,10 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     on_cnt = {s: sum(r["sec"] == s for r in onsite) for s in ("进行中", "已确认排期", "待排期", "潜在需求")}
     dated = [r for r in onsite if r["start"] != "9999"]
     nodate = len(onsite) - len(dated)
+    checks = summary.get("onsite_check", [])
+    ck_fail = sum(c["status"] == "fail" for c in checks)
+    ck_warn = sum(c["status"] == "warn" for c in checks)
+    ck_ok = sum(c["status"] == "ok" for c in checks)
 
     def short(when):
         return " – ".join(p[5:] if len(p) == 10 else p for p in when.split(" ~ "))
@@ -312,6 +326,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         rest.append(f"{ndown} 个 Matrix 类别停机")
     if cust:
         rest.append(f"{len(cust)} 条客户板卡任务")
+    if ck_fail:
+        rest.append(f"{ck_fail} 个现场任务收尾有缺漏")
     if rest:
         lede.append("另有 " + "、".join(rest) + "。")
 
@@ -341,7 +357,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         row("g", "进行中", on_cnt["进行中"], "d-onsite"),
         row("b", "已确认排期", on_cnt["已确认排期"], "d-onsite"),
         row("n", "待排期", on_cnt["待排期"] + on_cnt["潜在需求"], "d-onsite", "", f"{nodate} 条未填日期" if nodate else ""),
-    ])
+    ] + ([row("r" if ck_fail else "o" if ck_warn else "g", "收尾检查", ck_fail + ck_warn, "d-check", "",
+              f"{ck_fail} 个缺漏 · {ck_warn} 个提醒 · {ck_ok} 个全部通过")] if checks else []))
     biz_card = "".join([
         row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "",
             " · ".join(filter(None, [", ".join(sorted({r["model"] for r in cust if r["model"]})[:4]), f"逾期 {cust_over}"]))),
@@ -384,6 +401,23 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     def det(did, title_, count, body):
         return f"<details id='{did}'><summary><span>{esc(title_)}</span><b>{count}</b></summary>{body}</details>"
 
+    mark = {"ok": "✓", "warn": "!", "fail": "✕", "wait": "…"}
+    verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "进行中"}
+    sevc = {"ok": "g", "warn": "o", "fail": "r", "wait": "n"}
+
+    def check_item(c):
+        steps = "".join(f"<li class='s {sevc[s['status']]}' title='{esc(s['msg'] or s['text'])}'><i>{mark[s['status']]}</i>"
+                        f"<span>{esc(s['name'])}</span><small>{esc(s['text'])}</small></li>" for s in c["steps"])
+        notes = "".join(f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}</li>" for s in c["steps"] if s["status"] in ("fail", "warn") and s["msg"])
+        when = short(" ~ ".join(filter(None, [c.get("start"), c.get("end")])))
+        return (f"<article class='ck'><header><i class='dot {sevc[c['status']]}'></i><strong>{esc(c['customer'])}</strong>"
+                f"<span class='mute'>{esc(' · '.join(filter(None, [c.get('who'), when, c['oss']])))}</span><em class='v {sevc[c['status']]}'>{verdict[c['status']]}</em></header>"
+                f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}</article>")
+
+    check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → DUT 清单 → 证书齐全 → SharePoint 归档。"
+                  "进行中的任务只提醒，不算缺漏。</p>" + "".join(check_item(c) for c in checks)) if checks else \
+        "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
+
     details = "".join([
         det("d-int", "内部设备待办", len(internal),
             "<div class='tools'><span id='chip'></span><button class='link' onclick='cols()' id='colbtn'>显示全部列</button>"
@@ -391,6 +425,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         det("d-onsite", "现场校准排班", len(onsite), table(onsite, [("状态", "sec", 0), ("谁", "who", 0), ("时间", "when", 0), ("客户", "customer", 0),
             ("省份", "province", 0), ("板卡类型 × 数量", "boards", 0), ("OSS", "oss", 0), ("备注", "memo", 0)],
             lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
+        det("d-check", "现场收尾检查", f"{ck_fail + ck_warn} / {len(checks)}", check_body),
         det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
             ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
         det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
@@ -454,6 +489,16 @@ table:not(.all) .x{{display:none}}
 .dev .st{{display:flex;align-items:center;gap:8px;font-size:14px;margin:4px 0 12px}}
 .dev dl{{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0;font-size:13px}}.dev dt{{color:var(--ink2)}}.dev dd{{margin:0;word-break:break-word}}
 .hint{{color:var(--ink2);font-size:14px;padding:4px 2px}}
+.ck{{padding:14px 20px;border-top:1px solid var(--sep)}}.ck header{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
+.ck strong{{font-size:16px}}.ck .mute{{font-size:13px;flex:1}}.v{{font-style:normal;font-size:13px;font-weight:600}}
+.v.r{{color:var(--r)}}.v.o{{color:var(--o)}}.v.g{{color:var(--g)}}.v.n{{color:var(--ink2)}}
+.steps{{list-style:none;display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0;padding:0;counter-reset:s}}
+.s{{display:flex;align-items:center;gap:6px;padding:5px 10px 5px 6px;border-radius:999px;font-size:13px;background:var(--fill)}}
+.s i{{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:700;color:#fff;background:var(--n)}}
+.s.g i{{background:var(--g)}}.s.o i{{background:var(--o)}}.s.r i{{background:var(--r)}}
+.s.r{{background:color-mix(in srgb,var(--r) 12%,transparent)}}.s.o{{background:color-mix(in srgb,var(--o) 14%,transparent)}}
+.s small{{color:var(--ink2);font-size:12px}}
+.notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
 <main>
@@ -514,6 +559,7 @@ def main() -> int:
     with psycopg.connect() as conn:
         now, cust, internal, matrix, summary, quality = build(conn, a.window_days, a.domestic_days, a.horizon_days)
         summary["onsite"] = load_onsite(conn)
+        summary["onsite_check"] = load_onsite_check(conn)
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
     write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)

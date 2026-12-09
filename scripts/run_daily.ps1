@@ -33,6 +33,7 @@ if (-not $SkipFetch) {
 $steps += , @("standards", "scripts\collect_standards.py")
 $steps += , @("matrix", "scripts\collect_matrix.py")
 $steps += , @("onsite", "scripts\collect_onsite.py")
+$steps += , @("onsite_check", "scripts\check_onsite.py")
 $steps += , @("report", "scripts\report.py")
 
 $failed = 0
