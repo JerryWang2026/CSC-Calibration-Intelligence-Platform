@@ -11,7 +11,7 @@ import json
 import re
 import sys
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
@@ -358,7 +358,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         row("b", "已确认排期", on_cnt["已确认排期"], "d-onsite"),
         row("n", "待排期", on_cnt["待排期"] + on_cnt["潜在需求"], "d-onsite", "", f"{nodate} 条未填日期" if nodate else ""),
     ] + ([row("r" if ck_fail else "o" if ck_warn else "g", "收尾检查", ck_fail + ck_warn, "d-check", "",
-              f"{ck_fail} 个缺漏 · {ck_warn} 个提醒 · {ck_ok} 个全部通过")] if checks else []))
+              " · ".join(filter(None, [f"{ck_fail} 个缺漏", f"{ck_warn} 个提醒", f"{ck_ok} 个通过",
+                                       f"{len(checks) - ck_fail - ck_warn - ck_ok} 个准备中"])))] if checks else []))
     biz_card = "".join([
         row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "",
             " · ".join(filter(None, [", ".join(sorted({r["model"] for r in cust if r["model"]})[:4]), f"逾期 {cust_over}"]))),
@@ -402,20 +403,35 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         return f"<details id='{did}'><summary><span>{esc(title_)}</span><b>{count}</b></summary>{body}</details>"
 
     mark = {"ok": "✓", "warn": "!", "fail": "✕", "wait": "…"}
-    verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "进行中"}
+    verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "准备中"}
     sevc = {"ok": "g", "warn": "o", "fail": "r", "wait": "n"}
 
+    def uri(p):
+        return esc(PureWindowsPath(p).as_uri()) if p else ""
+
+    def chip(s):
+        inner = (f"<i>{mark[s['status']]}</i><span>{esc(s['name'])}</span><small>{esc(s['text'])}</small>")
+        tip = esc(s["msg"] or s["text"])
+        if s.get("path"):
+            return f"<li class='s {sevc[s['status']]}'><a href='{uri(s['path'])}' target='_blank' title='打开文件夹：{tip}'>{inner}</a></li>"
+        return f"<li class='s {sevc[s['status']]}' title='{tip}'>{inner}</li>"
+
     def check_item(c):
-        steps = "".join(f"<li class='s {sevc[s['status']]}' title='{esc(s['msg'] or s['text'])}'><i>{mark[s['status']]}</i>"
-                        f"<span>{esc(s['name'])}</span><small>{esc(s['text'])}</small></li>" for s in c["steps"])
+        steps = "".join(chip(s) for s in c["steps"])
         notes = "".join(f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}</li>" for s in c["steps"] if s["status"] in ("fail", "warn") and s["msg"])
         when = short(" ~ ".join(filter(None, [c.get("start"), c.get("end")])))
+        v = verdict[c["status"]]
+        if c["status"] == "wait":
+            v += f" · {c['ready_on'][5:]} 起检查" if c.get("ready_on") else " · 未填结束日期"
+        v_html = (f"<a class='v {sevc[c['status']]}' href='{uri(c['path'])}' target='_blank' title='打开服务器文件夹'>{v} ›</a>"
+                  if c.get("path") else f"<em class='v {sevc[c['status']]}'>{v}</em>")
         return (f"<article class='ck'><header><i class='dot {sevc[c['status']]}'></i><strong>{esc(c['customer'])}</strong>"
-                f"<span class='mute'>{esc(' · '.join(filter(None, [c.get('who'), when, c['oss']])))}</span><em class='v {sevc[c['status']]}'>{verdict[c['status']]}</em></header>"
+                f"<span class='mute'>{esc(' · '.join(filter(None, [c.get('who'), when, c['oss']])))}</span>{v_html}</header>"
                 f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}</article>")
 
     check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → DUT 清单 → 证书齐全 → SharePoint 归档。"
-                  "进行中的任务只提醒，不算缺漏。</p>" + "".join(check_item(c) for c in checks)) if checks else \
+                  "结束 5 天后仍缺的才提醒，之前算准备中。点状态或步骤直接打开对应文件夹。</p>"
+                  + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
 
     details = "".join([
@@ -498,6 +514,8 @@ table:not(.all) .x{{display:none}}
 .s.g i{{background:var(--g)}}.s.o i{{background:var(--o)}}.s.r i{{background:var(--r)}}
 .s.r{{background:color-mix(in srgb,var(--r) 12%,transparent)}}.s.o{{background:color-mix(in srgb,var(--o) 14%,transparent)}}
 .s small{{color:var(--ink2);font-size:12px}}
+.s a{{display:flex;align-items:center;gap:6px;color:inherit;text-decoration:none}}.s:has(a):hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
+a.v{{text-decoration:none}}a.v:hover{{text-decoration:underline}}
 .notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>

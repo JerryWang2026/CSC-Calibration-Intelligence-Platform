@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import tempfile
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,30 +118,37 @@ def dut_file(folder: Path) -> Path | None:
     return (daily or [f for f in xs if "failure" not in f.name.lower()] or [None])[0]
 
 
-def step(name, status, text, msg=""):
-    return {"name": name, "status": status, "text": text, "msg": msg}
+def step(name, status, text, msg="", path=None):
+    return {"name": name, "status": status, "text": text, "msg": msg, "path": str(path) if path else ""}
 
 
-def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planned: dict) -> dict:
-    done = job["section"] == "completed"
-    miss = "fail" if done else "warn"  # an in-progress job may legitimately still be filling things in
+def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planned: dict,
+              server_root: Path, today: date, grace: int) -> dict:
+    """Missing items only count as problems from <end date + grace days>; before that the job is 准备中 (wait)."""
+    end = next((job.get(k) for k in ("end", "done_date", "start") if job.get(k)), None)
+    ready_on = date.fromisoformat(end[:10]) + timedelta(days=grace) if end else None
+    ready = ready_on is not None and today >= ready_on
+    miss = "fail" if ready else "wait"
+    base = {"ready_on": ready_on.isoformat() if ready_on else None, "path": str(server_root)}
     planned = sum(v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
     nums = oss_numbers(job.get("oss", ""))
     steps = [step("OSS 编号", "ok", nums and "OSS-" + "/".join(nums) or "")]
     if not nums:
-        steps[0] = step("OSS 编号", "fail", "缺", "排班表没有填写 OSS 编号")
-        return {"steps": steps, "planned": planned}
+        steps[0] = step("OSS 编号", miss, "缺", "排班表没有填写 OSS 编号")
+        return {**base, "steps": steps, "planned": planned}
     folder = next((server[n] for n in nums if n in server), None)
     if folder is None:
-        steps.append(step("服务器文件夹", miss, "未建", f"服务器上没有 OSS-{nums[0]} 文件夹"))
-        return {"steps": steps, "planned": planned}
-    steps.append(step("服务器文件夹", "ok", "已建", folder.name))
+        steps.append(step("服务器文件夹", miss, "未建", f"服务器上没有 OSS-{nums[0]} 文件夹", server_root))
+        return {**base, "steps": steps, "planned": planned}
+    base["path"] = str(folder)
+    steps.append(step("服务器文件夹", "ok", "已建", folder.name, folder))
     planned = folder_planned.get(folder, planned)
 
+    dut_dir = folder / "02 DUT equipment list"
     f = dut_file(folder)
     rows = []
     if f is None:
-        steps.append(step("DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report"))
+        steps.append(step("DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report", dut_dir))
     else:
         st = f.stat()
         key, fp = f"{f}|{','.join(nums)}", f"{st.st_size}:{st.st_mtime_ns}"
@@ -151,51 +158,54 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
             try:
                 rows = read_dut(f, nums)
             except Exception as e:  # unreadable workbook is a finding, not a crash
-                steps.append(step("DUT 清单", "fail", "打不开", f"{f.name}: {e}"))
-                return {"steps": steps, "planned": planned, "folder": folder.name}
+                steps.append(step("DUT 清单", "fail", "打不开", f"{f.name}: {e}", dut_dir))
+                return {**base, "steps": steps, "planned": planned, "folder": folder.name}
             cache[key] = {"fp": fp, "rows": rows}
         fails = sum("fail" in r["status"].lower() for r in rows)
         txt = f"{len(rows)} 台" + (f"（{fails} fail）" if fails else "")
         if not rows:
-            steps.append(step("DUT 清单", miss, "空", f"{f.name} 里没有 SN"))
-        elif planned and len(rows) != planned and done:
-            steps.append(step("DUT 清单", "warn", txt, f"DUT 清单 {len(rows)} 台，排班表登记 {planned} 台"))
+            steps.append(step("DUT 清单", miss, "空", f"{f.name} 里没有 SN", dut_dir))
+        elif planned and len(rows) != planned:
+            steps.append(step("DUT 清单", "warn" if ready else "wait", txt, f"DUT 清单 {len(rows)} 台，排班表登记 {planned} 台", dut_dir))
         else:
-            steps.append(step("DUT 清单", "ok", txt, f.name))
+            steps.append(step("DUT 清单", "ok", txt, f.name, dut_dir))
 
-    certs = [n.upper() for n in files_under(folder / "05 Cal cert")]
+    cert_dir = folder / "05 Cal cert"
+    certs = [n.upper() for n in files_under(cert_dir)]
     if rows:
         lack = [r for r in rows if not has_sn(r["sn"], certs)]
         have = len(rows) - len(lack)
         if not lack:
-            steps.append(step("证书", "ok", f"{have}/{len(rows)}", ""))
+            steps.append(step("证书", "ok", f"{have}/{len(rows)}", "", cert_dir))
         else:
             hard = [r for r in lack if "fail" not in r["status"].lower()]
             names = [r["sn"] + ("(fail)" if r not in hard else "") for r in lack]
-            status = ("fail" if hard else "warn") if done else "wait"
+            status = ("fail" if hard else "warn") if ready else "wait"
             steps.append(step("证书", status, f"{have}/{len(rows)}",
-                              f"缺证书 {len(lack)} 台：{', '.join(names[:12])}{' …' if len(names) > 12 else ''}"))
+                              f"缺证书 {len(lack)} 台：{', '.join(names[:12])}{' …' if len(names) > 12 else ''}", cert_dir))
     else:
-        steps.append(step("证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空"))
+        steps.append(step("证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空", cert_dir))
 
     arch = next((archive[n] for n in nums if n in archive), None)
     if arch is None:
-        steps.append(step("SharePoint 归档", "warn" if done else "wait", "未归档", "Records Management 里还没有这个 OSS 文件夹" if done else ""))
+        steps.append(step("SharePoint 归档", "warn" if ready else "wait", "未归档",
+                          "Records Management 里还没有这个 OSS 文件夹", archive.get("_root")))
     else:
         a_names = {n.upper() for n in files_under(arch / "05 Cal cert")}
         gap = [n for n in certs if n not in a_names]
         if gap:
-            steps.append(step("SharePoint 归档", "fail" if done else "wait", f"差 {len(gap)}",
-                              f"SharePoint 比服务器少 {len(gap)} 个证书文件"))
+            steps.append(step("SharePoint 归档", "fail" if ready else "wait", f"差 {len(gap)}",
+                              f"SharePoint 比服务器少 {len(gap)} 个证书文件", arch / "05 Cal cert"))
         else:
-            steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name))
-    return {"steps": steps, "planned": planned, "folder": folder.name}
+            steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name, arch))
+    return {**base, "steps": steps, "planned": planned, "folder": folder.name}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fy", type=int, default=current_fy(date.today()))
     ap.add_argument("--dry", action="store_true", help="print results, do not store")
+    ap.add_argument("--grace-days", type=int, default=5, help="days after the job's end date before missing items are flagged")
     a = ap.parse_args()
     L.load_env()
     server_root = Path(os.environ.get("ONSITE_SERVER_ROOT", SERVER_ROOT))
@@ -206,6 +216,7 @@ def main() -> int:
     archive = {}
     for root in sorted(L.onedrive_root().glob(ARCHIVE_GLOB)):
         archive.update(index_folders(root))
+        archive["_root"] = root  # newest year's archive, linked when a job is not archived yet
     cache = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}
     import psycopg
     with psycopg.connect() as conn:
@@ -220,7 +231,7 @@ def main() -> int:
                 folder_planned[d] = folder_planned.get(d, 0) + sum(
                     v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
         for job in sorted(jobs, key=lambda j: j.get("start") or "9999"):
-            r = check_job(job, server, archive, cache, folder_planned)
+            r = check_job(job, server, archive, cache, folder_planned, server_root, date.today(), a.grace_days)
             same = next((x for x in results if r.get("folder") and x.get("folder") == r["folder"]), None)
             if same:  # one folder covers several schedule rows (e.g. OSS-107269&107265): show it once
                 same["customer"] += " / " + job["customer"]
