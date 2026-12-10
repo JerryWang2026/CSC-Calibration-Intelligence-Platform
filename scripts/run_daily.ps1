@@ -7,8 +7,11 @@ Set-Location $root
 $logDir = Join-Path $root ".local\logs"
 New-Item -ItemType Directory -Force $logDir | Out-Null
 $log = Join-Path $logDir ("run-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+# keep the whole log UTF-8 (Tee-Object writes UTF-16 on Windows PowerShell, which garbled mixed logs)
+$env:PYTHONIOENCODING = "utf-8"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 
-function Log($m) { ("{0:HH:mm:ss} {1}" -f (Get-Date), $m) | Tee-Object -FilePath $log -Append }
+function Log($m) { $line = "{0:HH:mm:ss} {1}" -f (Get-Date), $m; Write-Output $line; Add-Content -Path $log -Value $line -Encoding UTF8 }
 
 $bin = Join-Path $root ".local\pgwin\pgsql\bin"
 $data = Join-Path $root ".local\pgdata-win"
@@ -41,7 +44,7 @@ foreach ($s in $steps) {
     $name = $s[0]; $pyArgs = $s[1..($s.Count - 1)]
     Log "== $name"
     $out = & python @pyArgs 2>&1 | Out-String
-    $out.Trim() | Out-File -FilePath $log -Append -Encoding utf8
+    if ($out.Trim()) { Add-Content -Path $log -Value $out.Trim() -Encoding UTF8 }
     if ($LASTEXITCODE -ne 0) { $failed++; Log "FAILED: $name" } else { Log "ok: $name" }
 }
 Log "done, failed steps: $failed"

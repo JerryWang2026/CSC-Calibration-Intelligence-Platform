@@ -2,7 +2,7 @@
 
   python scripts/report.py [--out DIR] [--window-days 30]
 Default rules (placeholder until the rule engine exists; window is NOT yet confirmed by the user):
-  customer task: due = observation time + DTG days (DTG unrounded); overdue when due < now.
+  customer task: due = observation time + DTG working days (Mon–Fri, DTG unrounded); overdue when due < now.
   internal device: due = latest calibration_due; overdue when < today; 'due soon' within --window-days.
 """
 import argparse
@@ -60,7 +60,8 @@ SELECT v.content
 FROM source_record_presence p
 JOIN latest ON latest.id = p.ingestion_run_id
 JOIN raw_source_record rr ON rr.id = p.raw_source_record_id AND rr.source_locator LIKE 'standards:%%'
-JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_id = rr.id ORDER BY id DESC LIMIT 1) v ON true
+JOIN LATERAL (SELECT content FROM source_record_version WHERE id = p.source_record_version_id
+              OR (p.source_record_version_id IS NULL AND raw_source_record_id = rr.id) ORDER BY id DESC LIMIT 1) v ON true
 """
 
 ONSITE_SQL = INTERNAL_SQL.replace("'standards_list'", "'onsite_record'").replace("'standards:%%'", "'onsite:%%'")
@@ -111,9 +112,30 @@ def to_day(v):
         return None
 
 
+def no_midnight(v) -> str:
+    """Excel time-only cells (blank date) come through as '00:00:00'; show them as empty."""
+    s = L.clean(v)
+    return "" if s == "00:00:00" else s
+
+
+def add_workdays(start: datetime, days: float) -> datetime:
+    """start + DTG counted in working days (Mon–Fri); the fractional part is added as-is."""
+    whole, frac = int(days), days - int(days)
+    d = start
+    while whole > 0:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            whole -= 1
+    return d + timedelta(days=frac)
+
+
 def classify(c: dict, today: date, window: int, domestic_days: int = 15):
-    """Returns (task key or None, due, send date, oversea). Domestic devices warn at domestic_days, overseas at window."""
+    """Returns (task key or None, due, send date, oversea). Domestic devices warn at domestic_days, overseas at window.
+    A Send Date on/before the last Cal Date is stale (device came back, cell not cleared) and is ignored."""
     due, sent = to_day(c.get("Due")), to_day(c.get("Send Date"))
+    cal = to_day(c.get("Cal Date"))
+    if sent is not None and cal is not None and cal >= sent:
+        sent = None
     oversea = bool(L.clean(c.get("Oversea Vendor")))
     if sent is None and due is not None and due < today:
         key = "sendNow"
@@ -164,7 +186,7 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
     with conn.cursor() as cur:
         cur.execute(CUSTOMER_SQL, (SHANGHAI_ORG,))
         for kind, key, sn, pn, pdesc, customer, status, dtg, dock, obs in cur.fetchall():
-            due = obs + timedelta(days=float(dtg)) if dtg is not None else None
+            due = add_workdays(obs, float(dtg)) if dtg is not None else None
             state = "unknown" if due is None else "overdue" if due < now else "open"
             cust.append(dict(key=f"{kind}:{key}", sn=sn, pn=pn, model=board_model(pdesc), customer=customer or "", status=status, dtg=dtg, dock=dock, due=due, state=state))
         cust.sort(key=lambda r: (r["due"] is None, r["due"]))
@@ -172,7 +194,8 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
         cust = [r for r in cust if r["due"] is None or r["due"] <= now + timedelta(days=window)]
         cur.execute(INTERNAL_SQL)
         internal, summary = [], {k: 0 for k in TASKS} | {"none": 0, "active": 0}
-        quality = {"active_blank": [], "missing_due": [], "missing_id": 0, "dup_id": [], "bad_date": [], "sent_no_due": [], "sent_future": []}
+        quality = {"active_blank": [], "missing_due": [], "missing_id": 0, "dup_id": [], "bad_date": [], "sent_no_due": [], "sent_future": [],
+                   "stale_sent": [], "note_deactive": []}
         weeks: dict = {}
         seen: dict = {}
         devices: list = []
@@ -195,6 +218,10 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
                 if raw and to_day(raw) is None:
                     quality["bad_date"].append(f"{dev}:{col}")
             key, due, sent, oversea = classify(c, today, window, domestic_days)
+            if sent is None and to_day(c.get("Send Date")):
+                quality["stale_sent"].append(dev)
+            if re.search(r"deactiv", L.clean(c.get("Comments")) or "", re.I):
+                quality["note_deactive"].append(dev)
             if sent and sent > today:
                 quality["sent_future"].append(dev)
             if due is None:
@@ -218,10 +245,10 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
             internal.append(dict(
                 level=level, tk=key, dev=dev, sn=L.clean(c.get("SN")), model=L.clean(c.get("Model")), descr=L.clean(c.get("Description")),
                 type=L.clean(c.get("Type")), vendor=L.clean(c.get("Cal Vendor")), oversea=L.clean(c.get("Oversea Vendor")),
-                mat=L.clean(c.get("MAT Status"))[:10], cdate=to_day(c.get("Cal Date")), interval=L.clean(c.get("CI")),
+                mat=no_midnight(c.get("MAT Status"))[:10], cdate=to_day(c.get("Cal Date")), interval=L.clean(c.get("CI")),
                 due=due, sent=sent, sent_days=(today - sent).days if sent else None, rel=rel, task=label,
                 station=L.clean(c.get("Station_at")), cards=L.clean(c.get("Support cards")), saving=L.clean(c.get("Saving in 2027?")),
-                projection=L.clean(c.get("Projection")), eol=L.clean(c.get("EOL")),
+                projection=L.clean(c.get("Projection")), eol=no_midnight(c.get("EOL")),
                 comments=L.clean(c.get("Comments")), state=state))
         internal.sort(key=lambda r: (r["level"], r["due"] is None, r["due"] or date.max))
         quality["dup_id"] = sorted(k for k, n in seen.items() if n > 1)
@@ -236,7 +263,8 @@ def build(conn, window: int, domestic_days: int = 15, horizon: int = 90):
                     "FROM matrix_status WHERE ingestion_run_id = (SELECT max(ingestion_run_id) FROM matrix_status) "
                     "ORDER BY is_down DESC, down_ratio DESC NULLS LAST, downtime_end NULLS LAST, row_number")
         matrix = [dict(bc=bc, pn=pn, ratio=ratio, start=s, end=e, reason=reason, note=note, info=info,
-                       state="overdue" if ratio == 100 else "due soon" if ratio and ratio > 0 else "ok")
+                       state="ok" if not ratio else "expired" if e is not None and to_day(e) is not None and to_day(e) < today
+                       else "overdue" if ratio == 100 else "due soon")
                   for bc, pn, ratio, s, e, reason, note, info in cur.fetchall()]
     return now, cust, internal, matrix, summary, quality
 
@@ -263,7 +291,8 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     ws3.append(["Booking class", "PN", "Down ratio", "Downtime start", "Downtime end", "Reason", "Note", "State"])
     for r in matrix:
         if r["state"] != "ok":
-            ws3.append([r["bc"], r["pn"], float(r["ratio"]), r["start"], r["end"], r["reason"], r["note"], "down" if r["state"] == "overdue" else "partial"])
+            ws3.append([r["bc"], r["pn"], float(r["ratio"]), r["start"], r["end"], r["reason"], r["note"],
+                        {"overdue": "down", "expired": "window ended, confirm"}.get(r["state"], "partial")])
     for row in ws3.iter_rows(min_row=2):
         for c in row:
             c.fill = red if row[7].value == "down" else amber
@@ -291,13 +320,15 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
     mdown = [r for r in matrix if r["state"] != "ok"]
     ndown = sum(r["state"] == "overdue" for r in matrix)
+    nexp = sum(r["state"] == "expired" for r in matrix)
+    npart = len(mdown) - ndown - nexp
     n_send, n_chase, n_track = summary["sendNow"], summary["chase"], summary["track"]
     n_soon = summary["book"] + summary["bookOs"]
     urgent = n_send + n_chase
     cust_over = sum(r["state"] == "overdue" for r in cust)
     on_cnt = {s: sum(r["sec"] == s for r in onsite) for s in ("进行中", "已确认排期", "待排期", "潜在需求")}
     dated = [r for r in onsite if r["start"] != "9999"]
-    nodate = len(onsite) - len(dated)
+    nodate = sum(r["start"] == "9999" for r in onsite if r["sec"] in ("待排期", "潜在需求"))
     checks = summary.get("onsite_check", [])
     ck_fail = sum(c["status"] == "fail" for c in checks)
     ck_warn = sum(c["status"] == "warn" for c in checks)
@@ -363,9 +394,11 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     biz_card = "".join([
         row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "",
             " · ".join(filter(None, [", ".join(sorted({r["model"] for r in cust if r["model"]})[:4]), f"逾期 {cust_over}"]))),
-        row("r" if ndown else "n", "Matrix 停机", ndown, "d-matrix", "", f"另有 {len(mdown) - ndown} 个部分停机" if len(mdown) > ndown else ""),
+        row("r" if ndown else "o" if nexp else "n", "Matrix 停机", ndown, "d-matrix", "",
+            " · ".join(filter(None, [f"{nexp} 个停机窗口已过期，待确认" if nexp else "", f"另有 {npart} 个部分停机" if npart else ""]))),
     ])
-    q_issues = len(quality["active_blank"]) + len(quality["missing_due"]) + quality["missing_id"] + len(quality["dup_id"]) + len(quality["bad_date"]) + len(quality["sent_future"])
+    q_issues = (len(quality["active_blank"]) + len(quality["missing_due"]) + quality["missing_id"] + len(quality["dup_id"])
+                + len(quality["bad_date"]) + len(quality["sent_future"]) + len(quality["stale_sent"]) + len(quality["note_deactive"]))
 
     # level 3: detail tables, collapsed until asked for
     def table(rows, cols, sev, tid=""):
@@ -397,6 +430,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         f"缺设备 ID {quality['missing_id']} 条；重复 ID {len(quality['dup_id'])} 个（{', '.join(quality['dup_id']) or '无'}）",
         f"日期格式异常 {len(quality['bad_date'])} 处（{', '.join(quality['bad_date']) or '无'}）",
         f"送校日期在未来 {len(quality['sent_future'])} 条（{', '.join(quality['sent_future']) or '无'}）",
+        f"送校日期早于上次校准（已返回、Send Date 未清空，按未送出处理）{len(quality['stale_sent'])} 条（{', '.join(quality['stale_sent']) or '无'}）",
+        f"备注写了停用但 Active 栏仍是 Active {len(quality['note_deactive'])} 条（{', '.join(quality['note_deactive']) or '无'}）",
     ])
 
     def det(did, title_, count, body):
@@ -456,7 +491,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
             ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
         det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
-            ("开始", "start", 0), ("结束", "end", 0), ("原因", "reason", 0), ("备注", "note", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
+            ("开始", "start", 0), ("结束", "end", 0), ("原因", "reason", 0), ("备注", "note", 0)],
+            lambda r: {"overdue": "r", "expired": "n"}.get(r["state"], "o"))),
         det("d-sched", f"未来 {horizon} 天送校排期", f"{len(summary['schedule'])} 周",
             "<div class='scroll'><table><thead><tr><th>周（周一起）</th><th>国内</th><th>海外</th><th>设备 ID</th></tr></thead>"
             f"<tbody>{sched}</tbody></table></div>" + ("" if sched else "<p class='empty'>未来没有需要送校的设备。</p>")),

@@ -6,7 +6,7 @@ For every started job in the onsite record (completed + in progress):
   2 Server folder  a folder named ...OSS-<n>... exists under the onsite server
   3 DUT list       '02 DUT equipment list' holds the Daily Report with the calibrated SNs
   4 Cal certs      every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
-  5 SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same certs
+  5 SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same PDF certs
 Results are stored per OSS as source records (data source 'onsite_check'); the report reads the latest run.
 Daily Report contents are cached by file size+mtime in .local/cache so unchanged workbooks are not re-read.
 """
@@ -38,7 +38,8 @@ WITH latest AS (
 SELECT v.content FROM source_record_presence p
 JOIN latest ON latest.id = p.ingestion_run_id
 JOIN raw_source_record rr ON rr.id = p.raw_source_record_id AND rr.source_locator LIKE %s
-JOIN LATERAL (SELECT content FROM source_record_version WHERE raw_source_record_id = rr.id ORDER BY id DESC LIMIT 1) v ON true
+JOIN LATERAL (SELECT content FROM source_record_version WHERE id = p.source_record_version_id
+              OR (p.source_record_version_id IS NULL AND raw_source_record_id = rr.id) ORDER BY id DESC LIMIT 1) v ON true
 """
 
 
@@ -232,13 +233,16 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
                           "Records Management 里还没有这个 OSS 文件夹", archive.get("_root")))
     else:
         a_names = {n.upper() for n in files_under(arch / "05 Cal cert")}
-        gap = [n for n in cert_files if n.upper() not in a_names]
+        # only PDF certificates must be archived; raw data (.csv) and drafts (.doc) are optional
+        gap = [n for n in cert_files if n.upper() not in a_names and n.lower().endswith(".pdf")]
+        other = sum(n.upper() not in a_names and not n.lower().endswith(".pdf") for n in cert_files)
         if gap:
             steps.append(step("SharePoint 归档", "fail" if ready else "wait", f"差 {len(gap)}",
-                              f"SharePoint 比服务器少 {len(gap)} 个证书文件", arch / "05 Cal cert",
+                              f"SharePoint 比服务器少 {len(gap)} 个 PDF 证书", arch / "05 Cal cert",
                               [{"sn": "", "model": "", "why": n} for n in sorted(gap)]))
         else:
-            steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name, arch))
+            steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name
+                              + (f"（另有 {other} 个非 PDF 文件未归档，不要求）" if other else ""), arch))
     return {**base, "steps": steps, "planned": planned, "folder": folder.name}
 
 

@@ -135,13 +135,19 @@ class Run:
                     "ON CONFLICT (data_source_id,source_locator) DO UPDATE SET source_locator=EXCLUDED.source_locator RETURNING id",
                     (self.ds, locator))
         raw = cur.fetchone()[0]
-        cur.execute("INSERT INTO source_record_presence(ingestion_run_id,raw_source_record_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
-                    (self.run, raw))
         cur.execute("INSERT INTO source_record_version(raw_source_record_id,ingestion_run_id,content,content_sha256,observed_at) "
                     "VALUES(%s,%s,%s,%s,%s) ON CONFLICT (raw_source_record_id,content_sha256) DO NOTHING RETURNING id",
                     (raw, self.run, json.dumps(content, ensure_ascii=False, default=str), sha(content), self.now))
         row = cur.fetchone()
         self.stats["new_versions" if row else "unchanged"] += 1
+        if row:
+            ver = row[0]
+        else:  # identical content stored earlier (possibly before a different version): point the presence at it
+            cur.execute("SELECT id FROM source_record_version WHERE raw_source_record_id=%s AND content_sha256=%s", (raw, sha(content)))
+            ver = cur.fetchone()[0]
+        cur.execute("INSERT INTO source_record_presence(ingestion_run_id,raw_source_record_id,source_record_version_id) VALUES(%s,%s,%s) "
+                    "ON CONFLICT (ingestion_run_id,raw_source_record_id) DO UPDATE SET source_record_version_id=EXCLUDED.source_record_version_id",
+                    (self.run, raw, ver))
         return row[0] if row else None
 
     @staticmethod
