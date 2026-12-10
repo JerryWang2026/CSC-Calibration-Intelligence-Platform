@@ -8,6 +8,7 @@ For every started job in the onsite record (completed + in progress):
   02 DUT list      '02 DUT equipment list' holds the Daily Report with the calibrated SNs
   03 Verify log    '03 Standard verify log' holds at least 3 files (before / during / after)
   05 Cal certs     every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
+  NI website     every NI-format cert (customer_SN_date.pdf) shows the same SN + cal date on sine.ni.com
   SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same PDF certs
 Results are stored per OSS as source records (data source 'onsite_check'); the report reads the latest run.
 Daily Report contents are cached by file size+mtime in .local/cache so unchanged workbooks are not re-read.
@@ -18,7 +19,7 @@ import os
 import re
 import sys
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -190,7 +191,7 @@ def step(name, status, text, msg="", path=None, items=None):
 
 
 def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planned: dict,
-              server_root: Path, today: date, grace: int) -> dict:
+              server_root: Path, today: date, grace: int, ni: "NiSite") -> dict:
     """Missing items only count as problems from <end date + grace days>; before that the job is 准备中 (wait)."""
     end = next((job.get(k) for k in ("end", "done_date", "start") if job.get(k)), None)
     ready_on = date.fromisoformat(end[:10]) + timedelta(days=grace) if end else None
@@ -280,7 +281,143 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         else:
             steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name
                               + (f"（另有 {other} 个非 PDF 文件未归档，不要求）" if other else ""), arch))
+    steps.append(ni_step(cert_files, ni, miss))
     return {**base, "steps": steps, "planned": planned, "folder": folder.name}
+
+
+NI_URL = "https://sine.ni.com/apps/utf8/nical.main"
+NI_CACHE = L.ROOT / ".local" / "cache" / "ni_certs.json"
+# '<customer>_<SN>_<Weekday>, <Month> <d>, <yyyy> <hh-mm-ss>.pdf' (NI cal executive naming); third-party certs don't match
+CERT_RE = re.compile(r"_([0-9A-Z]{5,})_(?:As Found.*?As Left Date- )?(?:[A-Za-z]+, )?([A-Za-z]+ \d{1,2}, \d{4}|\d{1,2} [A-Za-z]+, \d{4})")
+NI_JS = """async (sns) => Promise.all(sns.map(async sn => {
+  const sid = document.querySelector('input[name=session_id]')?.value || '';
+  const r = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({session_id: sid, serial_number: sn}).toString()});
+  return [sn, r.status, await r.text()];
+}))"""
+
+
+def cert_sn_dates(names: list[str]) -> dict[str, date]:
+    """SN -> newest certificate date, from NI-format certificate PDF names."""
+    out = {}
+    for n in names:
+        m = n.lower().endswith(".pdf") and CERT_RE.search(n)
+        if not m:
+            continue
+        for fmt in ("%B %d, %Y", "%d %B, %Y"):
+            try:
+                d = datetime.strptime(m.group(2), fmt).date()
+                break
+            except ValueError:
+                d = None
+        if d and (m.group(1).upper() not in out or d > out[m.group(1).upper()]):
+            out[m.group(1).upper()] = d
+    return out
+
+
+class NiSite:
+    """NI online certificate lookup (sine.ni.com Instrument Certificate Generator), read-only.
+    The site sits behind a Cloudflare check that only a visible browser passes, so Edge runs headed but off-screen
+    with a persistent profile. Lookups run in-page (fetch) 8 at a time; confirmed results are cached for good,
+    unconfirmed ones are re-queried after 12 hours."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled, self.error, self._pw, self._ctx, self._page = enabled, "", None, None, None
+        self.cache = json.loads(NI_CACHE.read_text(encoding="utf-8")) if NI_CACHE.exists() else {}
+
+    def _open(self):
+        from playwright.sync_api import sync_playwright
+        import time
+        self._pw = sync_playwright().start()
+        prof = L.ROOT / ".local" / "cache" / "ni_profile"
+        prof.mkdir(parents=True, exist_ok=True)
+        self._ctx = self._pw.chromium.launch_persistent_context(
+            str(prof), headless=False, channel="msedge", ignore_default_args=["--enable-automation"],
+            args=["--disable-blink-features=AutomationControlled", "--window-position=-32000,-32000"])
+        self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        self._page.goto(NI_URL, wait_until="load", timeout=90000)
+        for _ in range(60):  # Cloudflare challenge page reloads itself into the form
+            try:
+                if self._page.locator("input[name=serial_number]").count():
+                    return
+            except Exception:
+                pass
+            time.sleep(1)
+        raise RuntimeError("NI 网站没有通过 Cloudflare 验证")
+
+    def lookup(self, want: dict[str, date]) -> None:
+        if not self.enabled or self.error:
+            return
+        now = datetime.now()
+        todo = [sn for sn, d in want.items()
+                if sn not in self.cache or (not self.matches(self.cache[sn], d)
+                                            and now - datetime.fromisoformat(self.cache[sn]["at"]) > timedelta(hours=12))]
+        if not todo:
+            return
+        for attempt in (1, 2):
+            try:
+                if self._page is None:
+                    self._open()
+                self._query(todo, now)
+                self.error = ""
+                break
+            except Exception as e:  # site down / blocked: report it on the step, don't fail the whole check
+                self.error = str(e).splitlines()[0][:200]
+                self.close()  # first Cloudflare pass on a cold profile sometimes stalls; retry with a fresh window
+        NI_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        NI_CACHE.write_text(json.dumps(self.cache, ensure_ascii=False, indent=0), encoding="utf-8")
+
+    def _query(self, todo: list[str], now: datetime) -> None:
+        for i in range(0, len(todo), 8):
+            for sn, status, html in self._page.evaluate(NI_JS, [s for s in todo[i:i + 8] if s not in self.cache
+                                                               or self.cache[s]["at"] != now.isoformat(timespec="seconds")]):
+                if status != 200 or "Just a moment" in html:
+                    raise RuntimeError(f"NI 网站返回 {status}")
+                m = re.search(r"Calibration Date.*?(\d{2}-[A-Z]{3}-\d{2})", html, re.S)
+                part = re.search(r"Part Number[\s&nbsp;]*([0-9A-Z-]+)", html)
+                self.cache[sn] = {"date": datetime.strptime(m.group(1), "%d-%b-%y").date().isoformat() if m else None,
+                                  "part": part.group(1) if part else "", "at": now.isoformat(timespec="seconds")}
+        NI_CACHE.write_text(json.dumps(self.cache, ensure_ascii=False, indent=0), encoding="utf-8")
+
+    @staticmethod
+    def matches(hit: dict, cert: date) -> bool:
+        # same day (±1 for the US-side date) or a newer calibration already on the site
+        return bool(hit.get("date")) and date.fromisoformat(hit["date"]) >= cert - timedelta(days=1)
+
+    def close(self):
+        try:
+            if self._ctx:
+                self._ctx.close()
+            if self._pw:
+                self._pw.stop()
+        except Exception:
+            pass
+        self._pw = self._ctx = self._page = None
+
+
+def ni_step(cert_files: list[str], ni: NiSite, miss: str) -> dict:
+    want = cert_sn_dates(cert_files)
+    if not want:
+        return step("NI 网站", "ok", "不适用", "05 Cal cert 里没有 NI 格式的证书（客户名_SN_日期），不查网站", NI_URL)
+    if not ni.enabled:
+        return step("NI 网站", "wait", "未查", "本次运行跳过了 NI 网站核对", NI_URL)
+    ni.lookup(want)
+    found = {sn: ni.cache.get(sn) for sn in want}
+    unknown = [sn for sn, h in found.items() if h is None]
+    if unknown:
+        return step("NI 网站", "warn", "查不了", f"NI 网站暂时查不了（{ni.error or '未知原因'}），{len(unknown)} 张证书未核对", NI_URL)
+    bad = []
+    for sn, d in sorted(want.items()):
+        h = found[sn]
+        if not NiSite.matches(h, d):
+            why = (f"网站查不到这个 SN（证书日期 {d}）" if not h["date"]
+                   else f"网站上的校准日期是 {h['date']}，证书是 {d}，新证书还没上传")
+            bad.append({"sn": sn, "model": h.get("part", ""), "why": why})
+    ok = len(want) - len(bad)
+    if not bad:
+        return step("NI 网站", "ok", f"{ok}/{len(want)}", f"{len(want)} 张证书的 SN 和日期都和 NI 网站一致", NI_URL)
+    return step("NI 网站", miss, f"{ok}/{len(want)}",
+                f"{len(bad)} 张证书在 NI 网站上没有对上（SN + 校准日期）", NI_URL, bad)
 
 
 def main() -> int:
@@ -288,6 +425,7 @@ def main() -> int:
     ap.add_argument("--fy", type=int, default=current_fy(date.today()))
     ap.add_argument("--dry", action="store_true", help="print results, do not store")
     ap.add_argument("--grace-days", type=int, default=5, help="days after the job's end date before missing items are flagged")
+    ap.add_argument("--no-ni", action="store_true", help="skip the NI website certificate lookup")
     a = ap.parse_args()
     L.load_env()
     server_root = Path(os.environ.get("ONSITE_SERVER_ROOT", SERVER_ROOT))
@@ -306,29 +444,33 @@ def main() -> int:
             cur.execute(ONSITE_SQL, (f"onsite:FY{a.fy}:%",))
             jobs = [c for (c,) in cur.fetchall() if c["section"] in ("completed", "progress")]
         results = []
+        ni = NiSite(enabled=not a.no_ni)
         folder_planned = {}
         for job in jobs:
             d = next((server[n] for n in oss_numbers(job.get("oss", "")) if n in server), None)
             if d is not None:
                 folder_planned[d] = folder_planned.get(d, 0) + sum(
                     v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
-        for job in sorted(jobs, key=lambda j: j.get("start") or "9999"):
-            r = check_job(job, server, archive, cache, folder_planned, server_root, date.today(), a.grace_days)
-            same = next((x for x in results if r.get("folder") and x.get("folder") == r["folder"]), None)
-            if same:  # one folder covers several schedule rows (e.g. OSS-107269&107265): show it once
-                same["customer"] += " / " + job["customer"]
-                same["oss"] += " " + job.get("oss", "")
-                continue
-            worst = max((s["status"] for s in r["steps"]), key=RANK.get)
-            results.append({"oss": job.get("oss", ""), "customer": job["customer"], "who": job.get("who", ""),
-                            "section": job["section"], "start": job.get("start"), "end": job.get("end"), "status": worst, **r})
+        try:
+            for job in sorted(jobs, key=lambda j: j.get("start") or "9999"):
+                r = check_job(job, server, archive, cache, folder_planned, server_root, date.today(), a.grace_days, ni)
+                same = next((x for x in results if r.get("folder") and x.get("folder") == r["folder"]), None)
+                if same:  # one folder covers several schedule rows (e.g. OSS-107269&107265): show it once
+                    same["customer"] += " / " + job["customer"]
+                    same["oss"] += " " + job.get("oss", "")
+                    continue
+                worst = max((s["status"] for s in r["steps"]), key=RANK.get)
+                results.append({"oss": job.get("oss", ""), "customer": job["customer"], "who": job.get("who", ""),
+                                "section": job["section"], "start": job.get("start"), "end": job.get("end"), "status": worst, **r})
+        finally:
+            ni.close()
         CACHE.parent.mkdir(parents=True, exist_ok=True)
         CACHE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
         if a.dry:
             for r in results:
                 print(r["status"].upper().ljust(4), r["customer"][:22].ljust(22), " | ".join(f"{s['name']}:{s['status']}:{s['text']}" for s in r["steps"]))
             return 0
-        run = L.Run(conn, "onsite_check", "filesystem", "Onsite close-out checklist (server folder, DUT list, certs, SharePoint)",
+        run = L.Run(conn, "onsite_check", "filesystem", "Onsite close-out checklist (server folder, DUT list, certs, SharePoint, NI website)",
                     {"fy": a.fy, "server": str(server_root)})
         for r in results:
             key = r["oss"].split(" ")[0] or f"{r['customer']}|{r['start']}"
