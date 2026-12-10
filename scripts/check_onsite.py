@@ -281,7 +281,7 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         else:
             steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name
                               + (f"（另有 {other} 个非 PDF 文件未归档，不要求）" if other else ""), arch))
-    steps.append(ni_step(cert_files, ni, miss))
+    steps.append(ni_step(cert_files, ni, miss, [r["sn"] for r in rows if "fail" in r["status"].lower()]))
     return {**base, "steps": steps, "planned": planned, "folder": folder.name}
 
 
@@ -395,8 +395,15 @@ class NiSite:
         self._pw = self._ctx = self._page = None
 
 
-def ni_step(cert_files: list[str], ni: NiSite, miss: str) -> dict:
+def ni_step(cert_files: list[str], ni: NiSite, miss: str, fail_sns: list[str]) -> dict:
     want = cert_sn_dates(cert_files)
+    # boards that failed calibration get no certificate upload, even if a (fail) report sits in 05 Cal cert
+    skipped = [sn for sn in want if any(has_sn(f, [f"_{sn}_"]) for f in fail_sns)]
+    for sn in skipped:
+        del want[sn]
+    fnote = f"（{len(skipped)} 台 fail 不上传，未核对：{'、'.join(skipped)}）" if skipped else ""
+    if not want and skipped:
+        return step("NI 网站", "ok", "无需上传", fnote.strip("（）"), NI_URL)
     if not want:
         return step("NI 网站", "ok", "不适用", "05 Cal cert 里没有 NI 格式的证书（客户名_SN_日期），不查网站", NI_URL)
     if not ni.enabled:
@@ -415,9 +422,9 @@ def ni_step(cert_files: list[str], ni: NiSite, miss: str) -> dict:
             bad.append({"sn": sn, "model": h.get("part", ""), "why": why})
     ok = len(want) - len(bad)
     if not bad:
-        return step("NI 网站", "ok", f"{ok}/{len(want)}", f"{len(want)} 张证书的 SN 和日期都和 NI 网站一致", NI_URL)
+        return step("NI 网站", "ok", f"{ok}/{len(want)}", f"{len(want)} 张证书的 SN 和日期都和 NI 网站一致{fnote}", NI_URL)
     return step("NI 网站", miss, f"{ok}/{len(want)}",
-                f"{len(bad)} 张证书在 NI 网站上没有对上（SN + 校准日期）", NI_URL, bad)
+                f"{len(bad)} 张证书在 NI 网站上没有对上（SN + 校准日期）{fnote}", NI_URL, bad)
 
 
 def main() -> int:
