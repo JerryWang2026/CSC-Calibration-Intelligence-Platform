@@ -96,6 +96,82 @@ def load_onsite(conn):
     return out
 
 
+CHANGE_SQL = """
+SELECT r.id, r.started_at, rr.source_locator, v.content
+FROM ingestion_run r
+JOIN data_source s ON s.id = r.data_source_id AND s.code = 'onsite_record'
+JOIN source_record_presence p ON p.ingestion_run_id = r.id
+JOIN raw_source_record rr ON rr.id = p.raw_source_record_id
+JOIN LATERAL (SELECT content FROM source_record_version WHERE id = p.source_record_version_id
+              OR (p.source_record_version_id IS NULL AND raw_source_record_id = rr.id) ORDER BY id DESC LIMIT 1) v ON true
+WHERE r.status LIKE 'completed%%'
+ORDER BY r.id
+"""
+CHANGE_FIELDS = {"section": "状态", "who": "人员", "start": "开始", "end": "结束", "oss": "OSS", "customer": "客户", "province": "省份",
+                 "boards": "板卡", "module_qty": "模块数", "total_qty": "总数", "days": "工作日", "manager": "经理", "done_date": "完成日期", "memo": "备注"}
+ALLOWANCE_FIELDS = {"who", "start", "end"}
+SECTION_NAMES = {"completed": "已完成", "progress": "进行中", "confirmed": "已确认排期", "waiting": "待排期", "potential": "潜在需求"}
+
+
+def load_onsite_changes(conn):
+    """Field-level edits to the onsite record workbook, found by comparing consecutive collector runs (newest first).
+    The sheet row number is ignored (inserting a row above would otherwise flag everything), and so is the automatic
+    进行中→已完成 switch the collector derives from the end date."""
+    runs: dict[int, tuple] = {}
+    with conn.cursor() as cur:
+        cur.execute(CHANGE_SQL)
+        for rid, at, loc, c in cur.fetchall():
+            runs.setdefault(rid, (at, {}))[1][loc] = c
+
+    def val(c, f):
+        v = c.get(f)
+        if f == "section":
+            return SECTION_NAMES.get(v, v or "")
+        if f == "boards":
+            return ", ".join(f"{k}×{n}" for k, n in (v or {}).items())
+        return "" if v is None else str(v)
+
+    def diff(old, new):
+        out = []
+        for f, label in CHANGE_FIELDS.items():
+            a, b = val(old, f), val(new, f)
+            if a == b or (f == "section" and {old.get(f), new.get(f)} == {"completed", "progress"}):
+                continue
+            out.append((label, a, b, f in ALLOWANCE_FIELDS))
+        return out
+
+    changes, prev, since = [], None, None
+    for at, cur_recs in runs.values():
+        if prev is None:
+            prev, since = cur_recs, at
+            continue
+        fys = {loc.split(":")[1] for loc in cur_recs}
+        gone = {l: c for l, c in prev.items() if l not in cur_recs and l.split(":")[1] in fys}
+        new = {l: c for l, c in cur_recs.items() if l not in prev}
+        # a record whose key changed (e.g. OSS number filled in) shows up as gone + new for the same customer
+        for nl, nc in list(new.items()):
+            ol = next((l for l, c in gone.items() if c.get("customer") == nc.get("customer")), None)
+            if ol:
+                prev[nl] = gone.pop(ol)
+                del new[nl]
+        when = at.astimezone()
+        for loc, c in cur_recs.items():
+            if loc in prev and (d := diff(prev[loc], c)):
+                changes += [dict(at=when, oss=c.get("oss") or "", customer=c.get("customer", ""), field=f, old=a, new=b,
+                                 money=m and c.get("section") in ("completed", "progress")) for f, a, b, m in d]
+        for loc, c in new.items():
+            changes.append(dict(at=when, oss=c.get("oss") or "", customer=c.get("customer", ""), field="新增记录", old="",
+                                new=f"{val(c, 'section')} · {c.get('who') or '未指派'} · {c.get('start') or '?'} ~ {c.get('end') or '?'}",
+                                money=c.get("section") in ("completed", "progress")))
+        for loc, c in gone.items():
+            changes.append(dict(at=when, oss=c.get("oss") or "", customer=c.get("customer", ""), field="删除记录",
+                                old=f"{val(c, 'section')} · {c.get('who') or '未指派'} · {c.get('start') or '?'} ~ {c.get('end') or '?'}",
+                                new="", money=c.get("section") in ("completed", "progress")))
+        prev = cur_recs
+    changes.sort(key=lambda x: x["at"], reverse=True)
+    return {"since": since.astimezone() if since else None, "items": changes}
+
+
 def statutory_holidays(years) -> dict[date, str]:
     """China statutory holiday days only: swapped rest days (休息日) and substitutes (补假) are left out,
     because the make-up working days cancel them out."""
@@ -567,6 +643,29 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                   "<th>出差日期</th><th class='n'>自然日</th><th>扣除的法定假日</th><th>重叠</th><th class='n'>补贴天数</th><th class='n'>补贴</th></tr></thead>"
                   f"<tbody>{arows}</tbody></table></div>") if allow else "<p class='empty'>没有已完成或进行中的现场任务。</p>"
 
+    chg = summary.get("onsite_changes") or {"since": None, "items": []}
+    citems, prev_key = chg["items"], None
+    crow = []
+    for x in citems:
+        key = (x["at"], x["oss"], x["customer"])
+        first = key != prev_key
+        prev_key = key
+        ts = f"{x['at']:%m-%d %H:%M}" if first else ""
+        crow.append(f"<tr class='{'m' if x['money'] else ''}{' g1' if first else ''}'><td>{ts}</td>"
+                    f"<td>{esc(x['oss']) if first else ''}</td><td>{esc(x['customer']) if first else ''}</td><td>{esc(x['field'])}</td>"
+                    f"<td><del>{esc(x['old'])}</del></td><td>{esc(x['new'])}</td></tr>")
+    since = f"{chg['since']:%Y-%m-%d %H:%M}" if chg["since"] else "下次刷新"
+    week_ago = datetime.now().astimezone() - timedelta(days=7)
+    recent = [x for x in citems if x["at"] >= week_ago]
+    rmoney = sum(x["money"] for x in recent)
+    change_foot = (f"<button class='link' onclick=\"go('d-change','')\">排班变更：近 7 天 {len(recent)} 处</button>"
+                   + (f" · <span class='red'>{rmoney} 处影响补贴</span>" if rmoney else ""))
+    change_body = (f"<p class='empty'>从 {since} 开始存档 01 CSC Cal Onsite record。每次刷新都和上一次的内容对比，列出改过的字段（插入行、行号变化不算改动）。"
+                   "这里只能看出改了什么、在哪次刷新时发现；要知道是谁改的，请在 Excel 里打开“版本历史”。"
+                   "<b class='red'>红色</b>表示已完成或进行中任务的人员、日期被改，会影响出差补贴。</p>"
+                   + (f"<div class='scroll'><table id='t-change'><thead><tr><th>发现时间</th><th>OSS</th><th>客户</th><th>字段</th><th>原来</th><th>现在</th></tr></thead>"
+                      f"<tbody>{''.join(crow)}</tbody></table></div>" if citems else "<p class='empty'>还没有发现改动。</p>"))
+
     details = "".join([
         det("d-int", "内部设备待办", len(internal),
             "<div class='tools'><span id='chip'></span><button class='link' onclick='cols()' id='colbtn'>显示全部列</button>"
@@ -576,6 +675,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
         det("d-check", "现场收尾检查", f"{ck_fail + ck_warn} / {len(checks)}", check_body),
         det("d-allow", "出差补贴", f"¥{sum(r['pay'] for r in allow):,.0f}", allow_body),
+        det("d-change", "排班变更记录", f"近 7 天 {len(recent)} 处", change_body),
         det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
             ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
         det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
@@ -662,6 +762,8 @@ button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hove
 .pk b{{font-size:15px;font-weight:600}}.pk small{{font-size:12px;color:var(--ink2)}}.pk:hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
 .pk[aria-pressed=true]{{background:var(--blue);color:#fff}}.pk[aria-pressed=true] small{{color:rgba(255,255,255,.85)}}
 th.n,td.n{{text-align:right;white-space:nowrap}}
+.red{{color:var(--r);font-weight:600}}#t-change tr.g1 td{{border-top:1px solid var(--sep)}}#t-change td{{border-bottom:0}}
+#t-change del{{color:var(--ink2)}}#t-change tr.m td:nth-child(n+4){{color:var(--r)}}#t-change tr.m del{{color:color-mix(in srgb,var(--r) 60%,transparent)}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
 <main data-gen="{loc:%Y%m%d%H%M%S}">
@@ -672,7 +774,7 @@ th.n,td.n{{text-align:right;white-space:nowrap}}
 <div id="dres" aria-live="polite"></div></div>
 <div class="grid">
 <section class="card"><h2>设备维护</h2>{dev_card}<p class="foot">共 {summary['active']} 台在管设备 · <button class="link" onclick="go('d-sched','')">{horizon} 天送校排期</button></p></section>
-<section class="card"><h2>现场校准</h2>{site_card}<p class="foot"><button class="link" onclick="go('d-allow','')">出差补贴：按员工查看每个 OSS 的天数</button></p></section>
+<section class="card"><h2>现场校准</h2>{site_card}<p class="foot"><button class="link" onclick="go('d-allow','')">出差补贴：按员工查看每个 OSS 的天数</button><br>{change_foot}</p></section>
 <section class="card"><h2>业务</h2>{biz_card}<p class="foot"><button class="link" onclick="go('d-quality','')">数据体检：{q_issues} 项待修正</button></p></section>
 </div>
 <div class="more"><h2>明细</h2><input id="q" type="search" placeholder="搜索 SN、设备 ID、客户、vendor" oninput="f()" aria-label="搜索明细"></div>
@@ -742,6 +844,7 @@ def main() -> int:
         summary["onsite_check"] = load_onsite_check(conn)
         summary["allowance"] = load_allowance(conn, date.today(), a.allowance_rate)
         summary["allowance_rate"] = a.allowance_rate
+        summary["onsite_changes"] = load_onsite_changes(conn)
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
     write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)
