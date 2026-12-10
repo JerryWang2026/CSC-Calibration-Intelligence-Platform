@@ -103,13 +103,13 @@ JOIN data_source s ON s.id = r.data_source_id AND s.code = 'onsite_record'
 JOIN source_record_presence p ON p.ingestion_run_id = r.id
 JOIN raw_source_record rr ON rr.id = p.raw_source_record_id
 JOIN LATERAL (SELECT content FROM source_record_version WHERE id = p.source_record_version_id
-              OR (p.source_record_version_id IS NULL AND raw_source_record_id = rr.id) ORDER BY id DESC LIMIT 1) v ON true
+              OR (p.source_record_version_id IS NULL AND raw_source_record_id = rr.id AND ingestion_run_id <= r.id) ORDER BY id DESC LIMIT 1) v ON true
 WHERE r.status LIKE 'completed%%'
 ORDER BY r.id
 """
 CHANGE_FIELDS = {"section": "状态", "who": "人员", "start": "开始", "end": "结束", "oss": "OSS", "customer": "客户", "province": "省份",
-                 "boards": "板卡", "module_qty": "模块数", "total_qty": "总数", "days": "工作日", "manager": "经理", "done_date": "完成日期", "memo": "备注"}
-ALLOWANCE_FIELDS = {"who", "start", "end"}
+                 "boards": "板卡", "legs": "轮换日期", "module_qty": "模块数", "total_qty": "总数", "days": "工作日", "manager": "经理", "done_date": "完成日期", "memo": "备注"}
+ALLOWANCE_FIELDS = {"who", "start", "end", "legs"}
 SECTION_NAMES = {"completed": "已完成", "progress": "进行中", "confirmed": "已确认排期", "waiting": "待排期", "potential": "潜在需求"}
 
 
@@ -129,6 +129,8 @@ def load_onsite_changes(conn):
             return SECTION_NAMES.get(v, v or "")
         if f == "boards":
             return ", ".join(f"{k}×{n}" for k, n in (v or {}).items())
+        if f == "legs":
+            return "；".join(f"{k} {s or '?'}~{e or '?'}" for k, (s, e) in (v or {}).items())
         return "" if v is None else str(v)
 
     def diff(old, new):
@@ -183,44 +185,48 @@ def statutory_holidays(years) -> dict[date, str]:
 def load_allowance(conn, today: date, rate: float):
     """Travel days per person per OSS for completed and in-progress on-site jobs.
     Calendar days start..end inclusive (weekends count), statutory holidays excluded; in-progress jobs count up to today.
+    When people took turns (per-person dates in the sheet, see collect_onsite.legs) each uses their own dates.
     A person's day that falls inside two jobs counts once, for the later-starting job."""
     with conn.cursor() as cur:
         cur.execute(ONSITE_SQL)
         jobs = [c for (c,) in cur.fetchall() if c["section"] in ("completed", "progress")]
-    jobs.sort(key=lambda c: (c["start"] or "9999", c["end"] or ""))
     years = {int(d[:4]) for c in jobs for d in (c["start"], c["end"]) if d} or {today.year}
     hol = statutory_holidays(range(min(years), max(years) + 1))
-    owner = {}  # (person, day) -> index of the job that day is paid under
-    spans = []
-    for i, c in enumerate(jobs):
+    trips = []  # (job, person, start, end, shared-with note)
+    for c in jobs:
         people = [p.strip() for p in re.split(r"[/,，、&+]| and ", c["who"] or "") if p.strip()] or ["未指派"]
-        if not (c["start"] and c["end"]):
-            spans.append((c, people, None, None))
-            continue
-        s, e = date.fromisoformat(c["start"]), date.fromisoformat(c["end"])
-        if c["section"] == "progress":
-            e = min(e, today)
-        spans.append((c, people, s, e))
+        lg = c.get("legs") or {}
         for p in people:
+            own = p in lg  # took turns: this person's own dates
+            s, e = lg[p] if own else (c["start"], c["end"])
+            trips.append((c, p, s and date.fromisoformat(s), e and date.fromisoformat(e), own))
+    trips.sort(key=lambda t: (t[2] or date.max, t[3] or date.max))
+    owner = {}  # (person, day) -> index of the trip that day is paid under
+    for i, (c, p, s, e, _) in enumerate(trips):
+        if s and e:
+            if c["section"] == "progress":
+                e = min(e, today)
             for k in range((e - s).days + 1):
                 d = s + timedelta(days=k)
                 if d not in hol:
                     owner[(p, d)] = i
     rows = []
-    for i, (c, people, s, e) in enumerate(spans):
-        for p in people:
-            base = dict(who=p, oss=c["oss"] or "", customer=c["customer"], sec="进行中" if c["section"] == "progress" else "已完成")
-            if s is None:
-                rows.append({**base, "when": "未填日期", "start": "9999", "cal": 0, "hol": "", "overlap": "", "days": 0, "pay": 0})
-                continue
-            span = [s + timedelta(days=k) for k in range((e - s).days + 1)]
-            h = [d for d in span if d in hol]
-            other = [d for d in span if d not in hol and owner.get((p, d)) != i]
-            days = len(span) - len(h) - len(other)
-            rows.append({**base, "when": f"{s:%m-%d} ~ {e:%m-%d}" + ("（至今天）" if c["section"] == "progress" else ""),
-                         "start": s.isoformat(), "cal": len(span), "days": days, "pay": days * rate,
-                         "hol": "、".join(f"{d:%m-%d}" for d in h),
-                         "overlap": f"{len(other)} 天算在其他 OSS" if other else ""})
+    for i, (c, p, s, e, note) in enumerate(trips):
+        base = dict(who=p, oss=c["oss"] or "", customer=c["customer"], sec="进行中" if c["section"] == "progress" else "已完成")
+        if not (s and e):
+            rows.append({**base, "when": "未填日期", "start": "9999", "cal": 0, "hol": "", "overlap": "", "days": 0, "pay": 0})
+            continue
+        if c["section"] == "progress":
+            e = min(e, today)
+        span = [s + timedelta(days=k) for k in range((e - s).days + 1)]
+        h = [d for d in span if d in hol]
+        other = [d for d in span if d not in hol and owner.get((p, d)) != i]
+        days = len(span) - len(h) - len(other)
+        rows.append({**base, "when": f"{s:%m-%d} ~ {e:%m-%d}" + ("（至今天）" if c["section"] == "progress" else "")
+                     + ("（轮换，本人日期）" if note else ""),
+                     "start": s.isoformat(), "cal": len(span), "days": days, "pay": days * rate,
+                     "hol": "、".join(f"{d:%m-%d}" for d in h),
+                     "overlap": f"{len(other)} 天算在其他 OSS" if other else ""})
     rows.sort(key=lambda r: (r["who"], r["start"]))
     return rows
 

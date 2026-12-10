@@ -8,6 +8,7 @@ Board types are the model columns (4145, 6570, Cabernet, ...) holding a quantity
 """
 import argparse
 import json
+import re
 import sys
 import tempfile
 from datetime import date, datetime, timedelta
@@ -40,7 +41,24 @@ def day(v):
         return v.isoformat()
     if isinstance(v, (int, float)) and 30000 < v < 80000:  # Excel serial typed into a date cell
         return (date(1899, 12, 30) + timedelta(days=int(v))).isoformat()
-    return L.clean(v) or None
+    s = L.clean(v)
+    if (m := DATE_RE.fullmatch(s.strip())):
+        return date(*map(int, m.groups())).isoformat()
+    return s or None
+
+
+DATE_RE = re.compile(r"(\d{4})[/.\-年](\d{1,2})[/.\-月](\d{1,2})日?")
+LEG_RE = re.compile(DATE_RE.pattern + r"\s*[（(]\s*([^）)]+?)\s*[）)]")
+
+
+def legs(start, end) -> dict | None:
+    """Per-person dates when people take turns on one job, written as '2026/10/20（Wantao）\\n2026/10/29（Qing）'
+    in the start and end cells. Returns {name: [start, end]} or None for a plain single date."""
+    found = {}
+    for i, v in enumerate((start, end)):
+        for y, mo, d, who in LEG_RE.findall(v if isinstance(v, str) else ""):
+            found.setdefault(who.strip(), [None, None])[i] = date(int(y), int(mo), int(d)).isoformat()
+    return found or None
 
 
 def parse(ws):
@@ -63,7 +81,11 @@ def parse(ws):
         if not cust or who == "Who":
             continue
         sec = section
-        end = day(g("end"))
+        lg = legs(g("start"), g("end"))
+        start, end = day(g("start")), day(g("end"))
+        if lg:
+            start = min((s for s, _ in lg.values() if s), default=None)
+            end = max((e for _, e in lg.values() if e), default=None)
         # job listed in the top block without a completion date and not yet ended = still in progress
         if sec == "completed" and not day(g("status")) and end and end >= date.today().isoformat():
             sec = "progress"
@@ -74,7 +96,7 @@ def parse(ws):
                 boards[name] = int(v) if float(v).is_integer() else v
         out.append({
             "section": sec, "row": n, "who": who, "customer": cust, "province": L.clean(g("province")),
-            "oss": L.clean(g("oss")).replace("\n", " "), "start": day(g("start")), "end": day(g("end")),
+            "oss": L.clean(g("oss")).replace("\n", " "), "start": start, "end": end, "legs": lg,
             "days": L.clean(g("days")), "memo": L.clean(g("memo")), "module_qty": L.clean(g("module_qty")),
             "total_qty": L.clean(g("total_qty")), "manager": L.clean(g("manager")), "done_date": day(g("status")),
             "boards": boards,
