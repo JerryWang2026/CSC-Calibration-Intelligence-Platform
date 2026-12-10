@@ -96,6 +96,59 @@ def load_onsite(conn):
     return out
 
 
+def statutory_holidays(years) -> dict[date, str]:
+    """China statutory holiday days only: swapped rest days (休息日) and substitutes (补假) are left out,
+    because the make-up working days cancel them out."""
+    import holidays  # pip install holidays
+    return {d: n for d, n in holidays.China(years=years, categories=("public",)).items()
+            if "休息日" not in n and "补假" not in n}
+
+
+def load_allowance(conn, today: date, rate: float):
+    """Travel days per person per OSS for completed and in-progress on-site jobs.
+    Calendar days start..end inclusive (weekends count), statutory holidays excluded; in-progress jobs count up to today.
+    A person's day that falls inside two jobs counts once, for the later-starting job."""
+    with conn.cursor() as cur:
+        cur.execute(ONSITE_SQL)
+        jobs = [c for (c,) in cur.fetchall() if c["section"] in ("completed", "progress")]
+    jobs.sort(key=lambda c: (c["start"] or "9999", c["end"] or ""))
+    years = {int(d[:4]) for c in jobs for d in (c["start"], c["end"]) if d} or {today.year}
+    hol = statutory_holidays(range(min(years), max(years) + 1))
+    owner = {}  # (person, day) -> index of the job that day is paid under
+    spans = []
+    for i, c in enumerate(jobs):
+        people = [p.strip() for p in re.split(r"[/,，、&+]| and ", c["who"] or "") if p.strip()] or ["未指派"]
+        if not (c["start"] and c["end"]):
+            spans.append((c, people, None, None))
+            continue
+        s, e = date.fromisoformat(c["start"]), date.fromisoformat(c["end"])
+        if c["section"] == "progress":
+            e = min(e, today)
+        spans.append((c, people, s, e))
+        for p in people:
+            for k in range((e - s).days + 1):
+                d = s + timedelta(days=k)
+                if d not in hol:
+                    owner[(p, d)] = i
+    rows = []
+    for i, (c, people, s, e) in enumerate(spans):
+        for p in people:
+            base = dict(who=p, oss=c["oss"] or "", customer=c["customer"], sec="进行中" if c["section"] == "progress" else "已完成")
+            if s is None:
+                rows.append({**base, "when": "未填日期", "start": "9999", "cal": 0, "hol": "", "overlap": "", "days": 0, "pay": 0})
+                continue
+            span = [s + timedelta(days=k) for k in range((e - s).days + 1)]
+            h = [d for d in span if d in hol]
+            other = [d for d in span if d not in hol and owner.get((p, d)) != i]
+            days = len(span) - len(h) - len(other)
+            rows.append({**base, "when": f"{s:%m-%d} ~ {e:%m-%d}" + ("（至今天）" if c["section"] == "progress" else ""),
+                         "start": s.isoformat(), "cal": len(span), "days": days, "pay": days * rate,
+                         "hol": "、".join(f"{d:%m-%d}" for d in h),
+                         "overlap": f"{len(other)} 天算在其他 OSS" if other else ""})
+    rows.sort(key=lambda r: (r["who"], r["start"]))
+    return rows
+
+
 TASKS = {  # level, label, row state; criteria follow the existing daily report (日报 rules.json / TASK_DEFS)
     "sendNow": (0, "立即送检 · 联系 vendor", "overdue"),
     "chase": (1, "催办 vendor · 超期未返回", "overdue"),
@@ -491,6 +544,29 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                   + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
 
+    allow = summary.get("allowance", [])
+    rate = summary.get("allowance_rate", 0)
+    per = {}
+    for r in allow:
+        t = per.setdefault(r["who"], {"oss": 0, "days": 0, "pay": 0})
+        t["oss"] += 1
+        t["days"] += r["days"]
+        t["pay"] += r["pay"]
+    pick = "".join(f"<button type='button' class='pk' data-w='{esc(w)}' onclick='pw(this)' aria-pressed='false'>"
+                   f"<b>{esc(w)}</b><small>{t['days']} 天 · ¥{t['pay']:,.0f}</small></button>" for w, t in sorted(per.items()))
+    arows = "".join(
+        f"<tr data-who='{esc(r['who'])}'><td>{esc(r['who'])}</td><td>{esc(r['oss'])}</td><td>{esc(r['customer'])}</td>"
+        f"<td>{esc(r['sec'])}</td><td>{esc(r['when'])}</td><td class='n'>{r['cal'] or ''}</td>"
+        f"<td>{esc(r['hol'])}</td><td>{esc(r['overlap'])}</td><td class='n'><b>{r['days']}</b></td><td class='n'>¥{r['pay']:,.0f}</td></tr>"
+        for r in allow)
+    allow_body = (f"<p class='empty'>已完成和进行中的现场任务，按开始到结束的自然日计算（含周末，进行中的算到今天），扣除法定节假日（调休的休息日不扣）；"
+                  f"同一个人同一天在两个 OSS 里只算一次，算在后开始的 OSS。补贴 ¥{rate:,.0f}/天。选一个人查看他每个 OSS 的天数。</p>"
+                  f"<div class='pks' role='group' aria-label='选择员工'><button type='button' class='pk' data-w='' onclick='pw(this)' aria-pressed='true'>"
+                  f"<b>全部</b><small>{sum(t['days'] for t in per.values())} 天 · ¥{sum(t['pay'] for t in per.values()):,.0f}</small></button>{pick}</div>"
+                  "<style id='pwcss'></style><div class='scroll'><table id='t-allow'><thead><tr><th>员工</th><th>OSS</th><th>客户</th><th>状态</th>"
+                  "<th>出差日期</th><th class='n'>自然日</th><th>扣除的法定假日</th><th>重叠</th><th class='n'>补贴天数</th><th class='n'>补贴</th></tr></thead>"
+                  f"<tbody>{arows}</tbody></table></div>") if allow else "<p class='empty'>没有已完成或进行中的现场任务。</p>"
+
     details = "".join([
         det("d-int", "内部设备待办", len(internal),
             "<div class='tools'><span id='chip'></span><button class='link' onclick='cols()' id='colbtn'>显示全部列</button>"
@@ -499,6 +575,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             ("省份", "province", 0), ("板卡类型 × 数量", "boards", 0), ("OSS", "oss", 0), ("备注", "memo", 0)],
             lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
         det("d-check", "现场收尾检查", f"{ck_fail + ck_warn} / {len(checks)}", check_body),
+        det("d-allow", "出差补贴", f"¥{sum(r['pay'] for r in allow):,.0f}", allow_body),
         det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
             ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
         det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
@@ -581,6 +658,10 @@ button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hove
 .why code{{font:600 12px ui-monospace,Consolas,monospace;color:var(--ink);margin-right:8px}}.why .mute{{margin-right:8px}}
 #toast{{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);max-width:90vw;padding:10px 16px;border-radius:12px;background:rgba(29,29,31,.92);color:#fff;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s;word-break:break-all}}#toast.on{{opacity:1}}
 .notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
+.pks{{display:flex;flex-wrap:wrap;gap:8px;padding:0 20px 14px}}.pk{{display:flex;flex-direction:column;align-items:flex-start;padding:8px 14px;border-radius:12px;background:var(--fill);text-align:left}}
+.pk b{{font-size:15px;font-weight:600}}.pk small{{font-size:12px;color:var(--ink2)}}.pk:hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
+.pk[aria-pressed=true]{{background:var(--blue);color:#fff}}.pk[aria-pressed=true] small{{color:rgba(255,255,255,.85)}}
+th.n,td.n{{text-align:right;white-space:nowrap}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
 <main data-gen="{loc:%Y%m%d%H%M%S}">
@@ -591,7 +672,7 @@ button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hove
 <div id="dres" aria-live="polite"></div></div>
 <div class="grid">
 <section class="card"><h2>设备维护</h2>{dev_card}<p class="foot">共 {summary['active']} 台在管设备 · <button class="link" onclick="go('d-sched','')">{horizon} 天送校排期</button></p></section>
-<section class="card"><h2>现场校准</h2>{site_card}</section>
+<section class="card"><h2>现场校准</h2>{site_card}<p class="foot"><button class="link" onclick="go('d-allow','')">出差补贴：按员工查看每个 OSS 的天数</button></p></section>
 <section class="card"><h2>业务</h2>{biz_card}<p class="foot"><button class="link" onclick="go('d-quality','')">数据体检：{q_issues} 项待修正</button></p></section>
 </div>
 <div class="more"><h2>明细</h2><input id="q" type="search" placeholder="搜索 SN、设备 ID、客户、vendor" oninput="f()" aria-label="搜索明细"></div>
@@ -630,6 +711,8 @@ const ok=!tf||!t||tf.split(',').includes(t);r.hidden=!(ok&&r.textContent.toLower
 if(q)document.querySelectorAll('details').forEach(d=>d.open=!!d.querySelector('tbody tr:not([hidden])'));
 document.getElementById('chip').innerHTML=tf?'只看：'+names[tf]+' · <button class="link" onclick="go(\\'d-int\\',\\'\\')">显示全部</button>':''}}
 function go(id,t){{tf=t;const d=document.getElementById(id);d.open=true;f();d.scrollIntoView({{behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'}})}}
+function pw(b){{document.querySelectorAll('.pk').forEach(x=>x.setAttribute('aria-pressed',x===b));const w=b.dataset.w;
+document.getElementById('pwcss').textContent=w?'#t-allow tbody tr:not([data-who="'+CSS.escape(w)+'"]){{display:none}}':''}}
 function cols(){{const t=document.getElementById('t-int');t.classList.toggle('all');
 document.getElementById('colbtn').textContent=t.classList.contains('all')?'收起次要列':'显示全部列'}}
 function csv(){{const rows=[...document.querySelectorAll('#t-int tr')].filter(r=>!r.hidden).map(r=>[...r.children].map(c=>'"'+c.textContent.replace(/"/g,'""')+'"').join(','));
@@ -648,6 +731,7 @@ def main() -> int:
     ap.add_argument("--window-days", type=int, default=30, help="warning window for overseas devices and customer tasks")
     ap.add_argument("--domestic-days", type=int, default=15)
     ap.add_argument("--horizon-days", type=int, default=90)
+    ap.add_argument("--allowance-rate", type=float, default=200, help="on-site travel allowance per day (CNY)")
     a = ap.parse_args()
     L.load_env()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -656,6 +740,8 @@ def main() -> int:
         now, cust, internal, matrix, summary, quality = build(conn, a.window_days, a.domestic_days, a.horizon_days)
         summary["onsite"] = load_onsite(conn)
         summary["onsite_check"] = load_onsite_check(conn)
+        summary["allowance"] = load_allowance(conn, date.today(), a.allowance_rate)
+        summary["allowance_rate"] = a.allowance_rate
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
     write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)
