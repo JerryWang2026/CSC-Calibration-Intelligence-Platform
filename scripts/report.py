@@ -437,6 +437,9 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     def det(did, title_, count, body):
         return f"<details id='{did}'><summary><span>{esc(title_)}</span><b>{count}</b></summary>{body}</details>"
 
+    STEP_ORDER = ["OSS 编号", "服务器文件夹", "01 发货清单", "02 DUT 清单", "03 标准核查", "04 温湿度", "05 证书", "06 校准数据", "SharePoint 归档"]
+    SHORT = {"服务器文件夹": "文件夹", "01 发货清单": "01 发货", "02 DUT 清单": "02 DUT", "03 标准核查": "03 核查",
+             "06 校准数据": "06 数据", "SharePoint 归档": "SharePoint", "OSS 编号": "OSS", "05 证书": "05 证书", "DUT 清单": "02 DUT"}
     mark = {"ok": "✓", "warn": "!", "fail": "✕", "wait": "…"}
     verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "准备中"}
     sevc = {"ok": "g", "warn": "o", "fail": "r", "wait": "n"}
@@ -445,11 +448,13 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         return esc(str(PureWindowsPath(p))) if p else ""
 
     def chip(s):
-        inner = (f"<i>{mark[s['status']]}</i><span>{esc(s['name'])}</span><small>{esc(s['text'])}</small>")
-        tip = esc(s["msg"] or s["text"])
+        if s is None:  # step not reached (an earlier step is missing): keep the slot so columns stay aligned
+            return "<li class='s x' aria-hidden='true'></li>"
+        inner = (f"<i>{mark[s['status']]}</i><span>{esc(SHORT.get(s['name'], s['name']))}</span><small>{esc(s['text'])}</small>")
+        tip = esc(s["name"] + "：" + (s["msg"] or s["text"]))
         if s.get("path"):
             return (f"<li class='s {sevc[s['status']]}'><button type='button' data-p='{unc(s['path'])}' onclick='op(this)' "
-                    f"title='复制路径：{unc(s['path'])}'>{inner}</button></li>")
+                    f"title='{tip}&#10;复制路径：{unc(s['path'])}'>{inner}</button></li>")
         return f"<li class='s {sevc[s['status']]}' title='{tip}'>{inner}</li>"
 
     def why_item(i):
@@ -462,7 +467,9 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         return f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}" + (f"<ul class='why'>{items}</ul>" if items else "") + "</li>"
 
     def check_item(c):
-        steps = "".join(chip(s) for s in c["steps"])
+        by = {s["name"]: s for s in c["steps"]}
+        order = STEP_ORDER + [n for n in by if n not in STEP_ORDER]  # older runs used other names
+        steps = "".join(chip(by.get(n)) for n in order if n in by or n in STEP_ORDER)
         notes = "".join(note(s) for s in c["steps"] if s["status"] in ("fail", "warn") and s["msg"])
         when = short(" ~ ".join(filter(None, [c.get("start"), c.get("end")])))
         v = verdict[c["status"]]
@@ -475,7 +482,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                 f"<span class='mute'>{esc(' · '.join(filter(None, [c.get('who'), when, c['oss']])))}</span>{v_html}</header>"
                 f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}</article>")
 
-    check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → DUT 清单 → 证书齐全 → SharePoint 归档。"
+    check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → 01 发货清单 → 02 DUT 清单 → 03 标准核查（before / during / after 至少 3 份）"
+                  " → 04 温湿度 → 05 证书齐全 → 06 校准数据 → SharePoint 归档。"
                   "结束 5 天后仍缺的才提醒，之前算准备中；fail 的板卡不出证书，不算缺。点状态或步骤会复制文件夹路径，Win+R 粘贴回车即可打开。</p>"
                   + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
@@ -555,13 +563,15 @@ table:not(.all) .x{{display:none}}
 .ck{{padding:14px 20px;border-top:1px solid var(--sep)}}.ck header{{display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
 .ck strong{{font-size:16px}}.ck .mute{{font-size:13px;flex:1}}.v{{font-style:normal;font-size:13px;font-weight:600}}
 .v.r{{color:var(--r)}}.v.o{{color:var(--o)}}.v.g{{color:var(--g)}}.v.n{{color:var(--ink2)}}
-.steps{{list-style:none;display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0;padding:0;counter-reset:s}}
-.s{{display:flex;align-items:center;gap:6px;padding:5px 10px 5px 6px;border-radius:999px;font-size:13px;background:var(--fill)}}
-.s i{{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:700;color:#fff;background:var(--n)}}
+.steps{{list-style:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:6px;margin:10px 0 0;padding:0}}
+.s{{display:grid;grid-template-columns:18px 1fr;column-gap:7px;align-items:center;min-width:0;padding:6px 8px 6px 7px;border-radius:10px;font-size:13px;background:var(--fill)}}
+.s span,.s small{{grid-column:2;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.s i{{grid-row:1/3;width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:700;color:#fff;background:var(--n)}}
+.s.x{{background:none;box-shadow:inset 0 0 0 1px var(--sep)}}
 .s.g i{{background:var(--g)}}.s.o i{{background:var(--o)}}.s.r i{{background:var(--r)}}
 .s.r{{background:color-mix(in srgb,var(--r) 12%,transparent)}}.s.o{{background:color-mix(in srgb,var(--o) 14%,transparent)}}
 .s small{{color:var(--ink2);font-size:12px}}
-.s button{{all:unset;display:flex;align-items:center;gap:6px;cursor:pointer;border-radius:999px}}.s:has(button):hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
+.s:has(button){{display:block;padding:0}}.s button{{all:unset;box-sizing:border-box;width:100%;display:grid;grid-template-columns:18px 1fr;column-gap:7px;align-items:center;padding:6px 8px 6px 7px;border-radius:10px;cursor:pointer}}.s:has(button):hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
 button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hover{{text-decoration:underline}}
 .s button:focus-visible,button.v:focus-visible{{outline:2px solid var(--b);outline-offset:3px}}
 .why{{list-style:none;margin:4px 0 6px;padding:0 0 0 14px;border-left:2px solid var(--sep);color:var(--ink2)}}.why li{{margin:2px 0}}

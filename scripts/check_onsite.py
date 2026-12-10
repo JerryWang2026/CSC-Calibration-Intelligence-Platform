@@ -4,9 +4,11 @@
 For every started job in the onsite record (completed + in progress):
   1 OSS number     the onsite record row carries an OSS number
   2 Server folder  a folder named ...OSS-<n>... exists under the onsite server
-  3 DUT list       '02 DUT equipment list' holds the Daily Report with the calibrated SNs
-  4 Cal certs      every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
-  5 SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same PDF certs
+  01 / 04 / 06     '01 Shipped equipment', '04 Temp and Humidity', '06 cal data' each hold at least one file
+  02 DUT list      '02 DUT equipment list' holds the Daily Report with the calibrated SNs
+  03 Verify log    '03 Standard verify log' holds at least 3 files (before / during / after)
+  05 Cal certs     every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
+  SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same PDF certs
 Results are stored per OSS as source records (data source 'onsite_check'); the report reads the latest run.
 Daily Report contents are cached by file size+mtime in .local/cache so unchanged workbooks are not re-read.
 """
@@ -62,6 +64,37 @@ def files_under(d: Path) -> list[str]:
     if not d.is_dir():
         return []
     return [f for _, _, fs in os.walk(d) for f in fs]
+
+
+JUNK = {".ds_store", "thumbs.db", "desktop.ini"}
+
+# server sub-folders that only need to hold files: (prefix, step name, folder label, minimum files, why)
+CONTENT = {
+    "01": ("01 发货清单", "01 Shipped equipment", 1, ""),
+    "03": ("03 标准核查", "03 Standard verify log", 3, "需要 before / during / after 3 份标准核查记录"),
+    "04": ("04 温湿度", "04 Temp and Humidity", 1, ""),
+    "06": ("06 校准数据", "06 cal data", 1, ""),
+}
+
+
+def subdir(folder: Path, prefix: str, label: str) -> Path:
+    """Sub-folder by its number ('06 cal data' / '06 Cal data'); falls back to the standard name."""
+    try:
+        hit = next((d for d in folder.iterdir() if d.is_dir() and d.name.startswith(prefix + " ")), None)
+    except OSError:
+        hit = None
+    return hit or folder / label
+
+
+def content_step(folder: Path, prefix: str, miss: str) -> dict:
+    name, label, need, why = CONTENT[prefix]
+    d = subdir(folder, prefix, label)
+    n = sum(not f.startswith("~$") and f.lower() not in JUNK for f in files_under(d))
+    if n >= need:
+        return step(name, "ok", f"{n} 个", "", d)
+    text = f"{n}/{need}" if need > 1 else ("空" if d.is_dir() else "缺文件夹")
+    msg = f"{d.name} " + ("文件夹不存在" if not d.is_dir() else f"只有 {n} 个文件" if n else "里没有文件")
+    return step(name, miss, text, msg + (f"，{why}" if why else ""), d)
 
 
 def has_sn(sn: str, names_upper: list[str]) -> bool:
@@ -166,7 +199,7 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
     base = {"ready_on": ready_on.isoformat() if ready_on else None, "path": str(server_root)}
     planned = sum(v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
     nums = oss_numbers(job.get("oss", ""))
-    steps = [step("OSS 编号", "ok", nums and "OSS-" + "/".join(nums) or "")]
+    steps = [step("OSS 编号", "ok", "已填", nums and "OSS-" + "/".join(nums) or "")]
     if not nums:
         steps[0] = step("OSS 编号", miss, "缺", "排班表没有填写 OSS 编号")
         return {**base, "steps": steps, "planned": planned}
@@ -177,12 +210,13 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
     base["path"] = str(folder)
     steps.append(step("服务器文件夹", "ok", "已建", folder.name, folder))
     planned = folder_planned.get(folder, planned)
+    steps.append(content_step(folder, "01", miss))
 
     dut_dir = folder / "02 DUT equipment list"
     f = dut_file(folder)
     rows = []
     if f is None:
-        steps.append(step("DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report", dut_dir))
+        steps.append(step("02 DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report", dut_dir))
     else:
         st = f.stat()
         key, fp = f"{f}|{','.join(nums)}", f"v3:{st.st_size}:{st.st_mtime_ns}"  # bump v<n> when the parser changes
@@ -192,18 +226,19 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
             try:
                 rows = read_dut(f, nums)
             except Exception as e:  # unreadable workbook is a finding, not a crash
-                steps.append(step("DUT 清单", "fail", "打不开", f"{f.name}: {e}", dut_dir))
+                steps.append(step("02 DUT 清单", "fail", "打不开", f"{f.name}: {e}", dut_dir))
                 return {**base, "steps": steps, "planned": planned, "folder": folder.name}
             cache[key] = {"fp": fp, "rows": rows}
         fails = sum("fail" in r["status"].lower() for r in rows)
-        txt = f"{len(rows)} 台" + (f"（{fails} fail）" if fails else "")
+        txt = f"{len(rows)} · {fails} fail" if fails else f"{len(rows)} 台"
         if not rows:
-            steps.append(step("DUT 清单", miss, "空", f"{f.name} 里没有 SN", dut_dir))
+            steps.append(step("02 DUT 清单", miss, "空", f"{f.name} 里没有 SN", dut_dir))
         elif planned and planned not in (len(rows), len(rows) - fails):
             # schedule count is the plan; the DUT list is what was actually calibrated, so this is info, not a problem
-            steps.append(step("DUT 清单", "ok", txt, f"{f.name}（排班计划 {planned} 台，实际以 DUT 清单为准）", dut_dir))
+            steps.append(step("02 DUT 清单", "ok", txt, f"{f.name}（排班计划 {planned} 台，实际以 DUT 清单为准）", dut_dir))
         else:
-            steps.append(step("DUT 清单", "ok", txt, f.name, dut_dir))
+            steps.append(step("02 DUT 清单", "ok", txt, f.name, dut_dir))
+    steps += [content_step(folder, "03", miss), content_step(folder, "04", miss)]
 
     cert_dir = folder / "05 Cal cert"
     cert_files = files_under(cert_dir)
@@ -212,9 +247,10 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         need = [r for r in rows if "fail" not in r["status"].lower()]  # fail boards get no certificate by design
         skipped = len(rows) - len(need)
         lack = [r for r in need if not has_sn(r["sn"], certs)]
-        txt = f"{len(need) - len(lack)}/{len(need)}" + (f" · {skipped} fail 不出证" if skipped else "")
+        txt = f"{len(need) - len(lack)}/{len(need)}"
+        fnote = f"{skipped} 台 fail 不出证书" if skipped else ""
         if not lack:
-            steps.append(step("证书", "ok", txt, "", cert_dir))
+            steps.append(step("05 证书", "ok", txt, fnote, cert_dir))
         else:
             items = [{"sn": r["sn"], "model": r["model"], "why": diagnose(r["sn"], cert_files, folder)} for r in lack]
             typo = {r["sn"].upper().translate(LOOKALIKE) for r in lack}
@@ -223,9 +259,10 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
             if extra:
                 items.append({"sn": "", "model": "", "why": f"另有 {len(extra)} 个证书的 SN 不在 DUT 清单里：{', '.join(extra[:12])}"
                               f"{' …' if len(extra) > 12 else ''}——DUT 清单可能没更新或填错"})
-            steps.append(step("证书", miss, txt, f"PASS 板卡缺证书 {len(lack)} 台", cert_dir, items))
+            steps.append(step("05 证书", miss, txt, f"PASS 板卡缺证书 {len(lack)} 台" + (f"（另 {fnote}）" if fnote else ""), cert_dir, items))
     else:
-        steps.append(step("证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空", cert_dir))
+        steps.append(step("05 证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空", cert_dir))
+    steps.append(content_step(folder, "06", miss))
 
     arch = next((archive[n] for n in nums if n in archive), None)
     if arch is None:
