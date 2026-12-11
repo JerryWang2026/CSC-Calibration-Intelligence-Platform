@@ -32,6 +32,7 @@ $steps = @()
 if (-not $SkipFetch) {
     $steps += , @("customer_apex", "scripts\collect_customer_apex.py", "--fetch")
     $steps += , @("internal_apex", "scripts\collect_internal_apex.py", "--fetch")
+    $steps += , @("onsite_so", "scripts\collect_onsite_so.py", "--fetch")
 }
 $steps += , @("standards", "scripts\collect_standards.py")
 $steps += , @("matrix", "scripts\collect_matrix.py")

@@ -15,6 +15,7 @@ from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
+from collect_onsite_so import PAGE_URL as SO_URL, load_open, oss_in  # noqa: E402
 
 SHANGHAI_ORG = "CSC"  # Shanghai rows carry Org=CSC in the APEX export (inferred from SO 5816163; the live fetch also filters Location=SHANGHAI)
 
@@ -526,6 +527,11 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     ] + ([row("r" if ck_fail else "o" if ck_warn else "g", "收尾检查", ck_fail + ck_warn, "d-check", "",
               " · ".join(filter(None, [f"{ck_fail} 个缺漏", f"{ck_warn} 个提醒", f"{ck_ok} 个通过",
                                        f"{len(checks) - ck_fail - ck_warn - ck_ok} 个准备中"])))] if checks else []))
+    so_checked, so_rows = summary.get("onsite_so") or (None, [])
+    if so_checked is not None:
+        so_sub = (f"APEX 114 · {so_checked.astimezone():%m-%d %H:%M} 查询 · "
+                  + (f"{len({r.get('SO#') for r in so_rows})} 个 SO" if so_rows else "全部已关闭"))
+        site_card += row("o" if so_rows else "g", "未关 Onsite SO", len(so_rows), "d-so", "", so_sub)
     biz_card = "".join([
         row("r" if cust_over else "o" if cust else "n", "客户板卡任务", len(cust), "d-cust", "",
             " · ".join(filter(None, [", ".join(sorted({r["model"] for r in cust if r["model"]})[:4]), f"逾期 {cust_over}"]))),
@@ -572,8 +578,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     def det(did, title_, count, body):
         return f"<details id='{did}'><summary><span>{esc(title_)}</span><b>{count}</b></summary>{body}</details>"
 
-    STEP_ORDER = ["OSS 编号", "服务器文件夹", "01 发货清单", "02 DUT 清单", "03 标准核查", "04 温湿度", "05 证书", "06 校准数据", "SharePoint 归档", "NI 网站"]
-    SHORT = {"服务器文件夹": "文件夹", "01 发货清单": "01 发货", "02 DUT 清单": "02 DUT", "03 标准核查": "03 核查",
+    STEP_ORDER = ["OSS 编号", "服务器文件夹", "01 发货清单", "02 DUT 清单", "03 标准核查", "04 温湿度", "05 证书", "06 校准数据", "SharePoint 归档", "NI 网站", "SO 关单"]
+    SHORT = {"服务器文件夹": "文件夹", "01 发货清单": "01 发货", "02 DUT 清单": "02 DUT", "03 标准核查": "03 核查", "SO 关单": "SO 关单",
              "06 校准数据": "06 数据", "SharePoint 归档": "SharePoint", "NI 网站": "NI 网站", "OSS 编号": "OSS", "05 证书": "05 证书", "DUT 清单": "02 DUT"}
     mark = {"ok": "✓", "warn": "!", "fail": "✕", "wait": "…"}
     verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "准备中"}
@@ -621,7 +627,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                 f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}</article>")
 
     check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → 01 发货清单 → 02 DUT 清单 → 03 标准核查（before / during / after 至少 3 份）"
-                  " → 04 温湿度 → 05 证书齐全 → 06 校准数据 → SharePoint 归档 → NI 网站（证书 SN 和校准日期能在 sine.ni.com 查到）。"
+                  " → 04 温湿度 → 05 证书齐全 → 06 校准数据 → SharePoint 归档 → NI 网站（证书 SN 和校准日期能在 sine.ni.com 查到）"
+                  " → SO 关单（APEX 114. CSC Onsite Open Order 里已经没有这个 OSS）。"
                   "结束 5 天后仍缺的才提醒，之前算准备中；fail 的板卡不出证书，不算缺。点状态或步骤会复制文件夹路径，Win+R 粘贴回车即可打开。</p>"
                   + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
@@ -670,6 +677,23 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                    + (f"<div class='scroll'><table id='t-change'><thead><tr><th>发现时间</th><th>OSS</th><th>客户</th><th>字段</th><th>原来</th><th>现在</th></tr></thead>"
                       f"<tbody>{''.join(crow)}</tbody></table></div>" if citems else "<p class='empty'>还没有发现改动。</p>"))
 
+    oss_of = {}
+    for o in summary.get("onsite_check", []):
+        for n in re.findall(r"(?<!\d)(1\d{5})(?!\d)", o.get("oss", "")):
+            oss_of[n] = o["customer"]
+    so_tab = [{**{k: r.get(k, "") for k in ("SO#", "SR#", "Customer", "Part Number", "SN", "Assigned Tech", "Service Status",
+                                              "Receipt Date", "Status Age", "Status Comment", "Notes")},
+               "oss": "、".join(f"OSS-{n} {oss_of[n]}" for n in sorted(oss_in(r)) if n in oss_of) or "未匹配到排班"} for r in so_rows]
+    so_body = ("<p class='empty'>APEX Global RMA Backlog → Location SHANGHAI → 114. CSC Onsite Open Order。列表为空表示所有 onsite SO 都已关闭；"
+               "每行按内容里出现的 OSS 编号对应到排班，对不上的显示“未匹配到排班”。"
+               f"<a class='link' href='{esc(SO_URL)}' target='_blank' rel='noopener'>打开 APEX ›</a></p>"
+               + (table(so_tab, [("SO#", "SO#", 0), ("对应排班", "oss", 0), ("客户", "Customer", 0), ("SN", "SN", 0), ("料号", "Part Number", 0),
+                                 ("技术员", "Assigned Tech", 0), ("状态", "Service Status", 0), ("收货", "Receipt Date", 0),
+                                 ("状态天数", "Status Age", 0), ("状态备注", "Status Comment", 0), ("SR#", "SR#", 0), ("Notes", "Notes", 0)],
+                        lambda r: "o") if so_tab else
+                  "<p class='empty'>" + (f"{so_checked.astimezone():%Y-%m-%d %H:%M} 查询：没有未关闭的 onsite SO。" if so_checked
+                                         else "还没有抓取过。运行 scripts/collect_onsite_so.py --fetch。") + "</p>"))
+
     details = "".join([
         det("d-int", "内部设备待办", len(internal),
             "<div class='tools'><span id='chip'></span><button class='link' onclick='cols()' id='colbtn'>显示全部列</button>"
@@ -678,6 +702,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             ("省份", "province", 0), ("板卡类型 × 数量", "boards", 0), ("OSS", "oss", 0), ("备注", "memo", 0)],
             lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
         det("d-check", "现场收尾检查", f"{ck_fail + ck_warn} / {len(checks)}", check_body),
+        det("d-so", "未关 Onsite SO", len(so_rows), so_body),
         det("d-allow", "出差补贴", f"{sum(r['days'] for r in allow)} 天", allow_body),
         det("d-change", "排班变更记录", f"近 7 天 {len(recent)} 处", change_body),
         det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
@@ -847,6 +872,7 @@ def main() -> int:
         summary["onsite_check"] = load_onsite_check(conn)
         summary["allowance"] = load_allowance(conn, date.today())
         summary["onsite_changes"] = load_onsite_changes(conn)
+        summary["onsite_so"] = load_open(conn)
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
     write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)

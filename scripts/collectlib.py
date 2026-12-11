@@ -59,6 +59,9 @@ def latest_saved_report(labels: list[str], name: str) -> str | None:
     """Newest '<name> YYYY[ ]MMDD' saved report, e.g. 'CSC Calibration 20260312' over '... 2023 1122'; ignores '... all'."""
     best, key = None, ""
     for t in labels:
+        if re.fullmatch(rf"(?:\d+\.\s*)?{re.escape(name)}", t.strip(), re.I) and not best:
+            best = t  # undated view, e.g. '114. CSC Onsite Open Order'; any dated one still wins
+            continue
         m = re.fullmatch(rf"(?:\d+\.\s*)?{re.escape(name)}\s+(\d{{4}})\s*(\d{{4}})?", t.strip(), re.I)
         if m and m.group(1) + (m.group(2) or "0000") >= key:
             best, key = t, m.group(1) + (m.group(2) or "0000")
