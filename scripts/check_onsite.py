@@ -10,7 +10,6 @@ For every started job in the onsite record (completed + in progress):
   05 Cal certs     every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
   NI website     every NI-format cert (customer_SN_date.pdf) shows the same SN + cal date on sine.ni.com
   SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same PDF certs
-  SO closed      APEX '114. CSC Onsite Open Order' (scripts/collect_onsite_so.py) no longer lists the OSS number
 Results are stored per OSS as source records (data source 'onsite_check'); the report reads the latest run.
 Daily Report contents are cached by file size+mtime in .local/cache so unchanged workbooks are not re-read.
 """
@@ -27,7 +26,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
 from collect_matrix import copy_open_file  # noqa: E402
 from collect_onsite import current_fy  # noqa: E402
-from collect_onsite_so import load_open, oss_in  # noqa: E402
 
 SERVER_ROOT = r"\\cn-sha-mfgtest\csc\Calibration onsite activity\02 Non-Napa Cal Certs"
 ARCHIVE_GLOB = "*TM-GSGC Records Management - *"
@@ -287,23 +285,6 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
     return {**base, "steps": steps, "planned": planned, "folder": folder.name}
 
 
-SO_URL = "https://apex.natinst.com/apexp/f?p=123:12"
-
-
-def so_step(nums: list[str], job: dict, so: tuple, ready: bool) -> dict:
-    """APEX '114. CSC Onsite Open Order' lists open onsite SOs; a row mentioning this OSS number means it is not closed."""
-    checked, rows = so
-    if checked is None:
-        return step("SO 关单", "wait", "未查", "还没有抓取过 APEX 114. CSC Onsite Open Order", SO_URL)
-    hits = [r for r in rows if set(nums) & oss_in(r)]
-    if not hits:
-        return step("SO 关单", "ok", "已关", f"APEX 开放订单里没有这个 OSS（{checked.astimezone():%m-%d %H:%M} 查询）", SO_URL)
-    items = [{"sn": r.get("SO#", ""), "model": r.get("Service Status", ""),
-              "why": " · ".join(filter(None, [r.get("Customer"), r.get("Assigned Tech"), r.get("Status Comment")]))} for r in hits]
-    st = "fail" if ready and job.get("section") == "completed" else "wait"
-    return step("SO 关单", st, f"未关 {len(hits)}", f"APEX 里还有 {len(hits)} 个开放的 onsite SO", SO_URL, items)
-
-
 NI_URL = "https://sine.ni.com/apps/utf8/nical.main"
 NI_CACHE = L.ROOT / ".local" / "cache" / "ni_certs.json"
 # '<customer>_<SN>_<Weekday>, <Month> <d>, <yyyy> <hh-mm-ss>.pdf' (NI cal executive naming); third-party certs don't match
@@ -469,7 +450,6 @@ def main() -> int:
         with conn.cursor() as cur:
             cur.execute(ONSITE_SQL, (f"onsite:FY{a.fy}:%",))
             jobs = [c for (c,) in cur.fetchall() if c["section"] in ("completed", "progress")]
-        so = load_open(conn)
         results = []
         ni = NiSite(enabled=not a.no_ni)
         folder_planned = {}
@@ -481,8 +461,6 @@ def main() -> int:
         try:
             for job in sorted(jobs, key=lambda j: j.get("start") or "9999"):
                 r = check_job(job, server, archive, cache, folder_planned, server_root, date.today(), a.grace_days, ni)
-                ready = bool(r.get("ready_on")) and date.today() >= date.fromisoformat(r["ready_on"])
-                r["steps"].append(so_step(oss_numbers(job.get("oss", "")), job, so, ready))
                 same = next((x for x in results if r.get("folder") and x.get("folder") == r["folder"]), None)
                 if same:  # one folder covers several schedule rows (e.g. OSS-107269&107265): show it once
                     same["customer"] += " / " + job["customer"]

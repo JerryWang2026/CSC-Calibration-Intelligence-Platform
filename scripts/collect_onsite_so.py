@@ -41,10 +41,6 @@ def load_open(conn):
         return last[1], [c for (c,) in cur.fetchall()]
 
 
-def oss_in(row: dict) -> set[str]:
-    """OSS numbers (1xxxxx) mentioned anywhere in an APEX row, e.g. 'OSS-107265' in Notes or Hwsa Contract No."""
-    return set(re.findall(r"(?<!\d)(1\d{5})(?!\d)", " ".join(str(v) for v in row.values() if v)))
-
 
 def main() -> int:
     ap = argparse.ArgumentParser()
