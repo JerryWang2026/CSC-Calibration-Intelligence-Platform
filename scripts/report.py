@@ -870,7 +870,7 @@ th.n,td.n{{text-align:right;white-space:nowrap}}
 <div class="grid">
 <section class="card"><h2>设备维护</h2>{dev_card}<p class="foot">共 {summary['active']} 台在管设备 · <button class="link" onclick="go('d-sched','')">{horizon} 天送校排期</button></p></section>
 <section class="card"><h2>现场校准</h2>{site_card}<p class="foot"><button class="link" onclick="go('d-allow','')">出差补贴：按员工查看每个 OSS 的天数</button><br>{change_foot}</p></section>
-<section class="card"><h2>业务</h2>{biz_card}<p class="foot"><button class="link" onclick="go('d-quality','')">数据体检：{q_issues} 项待修正</button></p></section>
+<section class="card"><h2>实验室校准</h2>{biz_card}<p class="foot"><button class="link" onclick="go('d-quality','')">数据体检：{q_issues} 项待修正</button></p></section>
 </div>
 <div class="more"><h2>明细</h2><input id="q" type="search" placeholder="搜索 SN、设备 ID、客户、vendor" oninput="f()" aria-label="搜索明细"></div>
 {details}
