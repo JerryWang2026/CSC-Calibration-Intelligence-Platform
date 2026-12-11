@@ -76,6 +76,37 @@ def load_onsite_check(conn):
         cur.execute(CHECK_SQL)
         rows = [c for (c,) in cur.fetchall()]
     return sorted(rows, key=lambda c: (CHECK_RANK.get(c["status"], 9), c.get("end") or ""), reverse=False)
+
+
+def load_qing_so_check(conn):
+    """Latest comparison of Qing's onsite DUT serial numbers with the SLA Onsite SO list."""
+    sql = """
+    WITH latest AS (
+        SELECT r.id, r.status, r.started_at
+        FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id
+        WHERE s.code = 'qing_so_check'
+        ORDER BY r.id DESC LIMIT 1
+    )
+    SELECT latest.status, latest.started_at, rr.source_locator, v.content
+    FROM latest
+    LEFT JOIN source_record_presence p ON p.ingestion_run_id = latest.id
+    LEFT JOIN raw_source_record rr ON rr.id = p.raw_source_record_id
+    LEFT JOIN source_record_version v ON v.id = p.source_record_version_id
+    ORDER BY rr.source_locator
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql)
+        rows = cur.fetchall()
+    if not rows:
+        return None
+    run_status, checked_at = rows[0][:2]
+    contents = {loc: content for _, _, loc, content in rows if loc and content}
+    summary = contents.get("qing-so:summary", {})
+    return {**summary, "run_status": run_status, "checked_at": checked_at,
+            "missing_items": [c for loc, c in contents.items() if loc.startswith("qing-so:missing:")],
+            "unverified_items": [c for loc, c in contents.items() if loc.startswith("qing-so:unverified:")]}
+
+
 DEACTIVE_SQL = INTERNAL_SQL.replace("'standards:%%'", "'deactive:%%'")
 ONSITE_SECTIONS = {"progress": (0, "进行中"), "confirmed": (1, "已确认排期"), "waiting": (2, "待排期"), "potential": (3, "潜在需求")}
 
@@ -469,6 +500,20 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     ck_fail = sum(c["status"] == "fail" for c in checks)
     ck_warn = sum(c["status"] == "warn" for c in checks)
     ck_ok = sum(c["status"] == "ok" for c in checks)
+    qso = summary.get("qing_so") or {}
+    qmissing = qso.get("missing_items", [])
+    qunverified = qso.get("unverified_items", [])
+    if qso.get("status") == "ok" and qso.get("run_status") == "completed":
+        q_value = str(len(qmissing))
+        q_sev = "r" if qmissing else "o" if qunverified else "g"
+        q_sub = f"{qso.get('total_sns', 0)} 个 SN 已查 · {qso.get('with_onsite_so', 0)} 个有 Onsite SO"
+        if qunverified:
+            q_sub += f" · {len(qunverified)} 项未核实"
+    elif qso.get("status") == "no_jobs":
+        q_value, q_sev, q_sub = "—", "o", "当前没有 Qing 的现场记录"
+    else:
+        q_value, q_sev = "未查", "o"
+        q_sub = qso.get("message") or "等待成功完成一次检查"
 
     def short(when):
         return " – ".join(p[5:] if len(p) == 10 else p for p in when.split(" ~ "))
@@ -527,6 +572,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     ] + ([row("r" if ck_fail else "o" if ck_warn else "g", "收尾检查", ck_fail + ck_warn, "d-check", "",
               " · ".join(filter(None, [f"{ck_fail} 个缺漏", f"{ck_warn} 个提醒", f"{ck_ok} 个通过",
                                        f"{len(checks) - ck_fail - ck_warn - ck_ok} 个准备中"])))] if checks else []))
+    site_card += row(q_sev, "Qing 漏创 Onsite SO", q_value, "d-qing-so", "", q_sub)
     so_checked, so_rows = summary.get("onsite_so") or (None, [])
     if so_checked is not None:
         so_sub = (f"APEX 114 · {so_checked.astimezone():%m-%d %H:%M} 查询 · "
@@ -607,8 +653,13 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         return f"<li>{sn}{model}{esc(i['why'])}</li>"
 
     def note(s):
-        items = "".join(why_item(i) for i in s.get("items") or [])
-        return f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}" + (f"<ul class='why'>{items}</ul>" if items else "") + "</li>"
+        entries = s.get("items") or []
+        items = "".join(why_item(i) for i in entries)
+        if items and s["name"] == "NI 网站":
+            detail = f"<details class='ni-issues'><summary>查看 {len(entries)} 条详情</summary><ul class='why'>{items}</ul></details>"
+        else:
+            detail = f"<ul class='why'>{items}</ul>" if items else ""
+        return f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}{detail}</li>"
 
     def check_item(c):
         by = {s["name"]: s for s in c["steps"]}
@@ -631,6 +682,23 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                   "结束 5 天后仍缺的才提醒，之前算准备中；fail 的板卡不出证书，不算缺。点状态或步骤会复制文件夹路径，Win+R 粘贴回车即可打开。</p>"
                   + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
+
+    qso_checked = qso.get("checked_at")
+    qso_when = f"{qso_checked.astimezone():%Y-%m-%d %H:%M}" if qso_checked else "尚未运行"
+    qso_body = (f"<p class='empty'>检查时间：{esc(qso_when)}。从当前 FY 排班中筛选 Qing 负责的 OSS，读取 02 DUT 清单 SN；"
+                "在 SLA_2026.xlsx 的 Raw data_without formulas 表中，只有 Service Type 包含 Onsite 且 SO Number 非空才算已创 SO。"
+                f"已检查 {qso.get('total_sns', 0)} 个唯一 SN，其中 {qso.get('with_onsite_so', 0)} 个找到 Onsite SO，"
+                f"{len(qmissing)} 个未找到，{len(qunverified)} 项未能核实。")
+    if qso.get("status") == "error" or qso.get("run_status") not in (None, "completed"):
+        qso_body += f" 检查异常：{esc(qso.get('message') or qso.get('run_status') or '数据源尚不可用')}。"
+    qso_body += "</p>"
+    qso_body += (table(qmissing, [("SN", "sn", 0), ("OSS", "oss", 0), ("客户", "customer", 0),
+                                  ("型号", "model", 0), ("DUT 状态", "dut_status", 0)], lambda r: "r")
+                 if qmissing else "<p class='empty'>没有发现漏创 Onsite SO 的 SN。</p>")
+    if qunverified:
+        qso_body += "<p class='empty'>以下排班无法核实，不计入漏创数量：</p><ul class='q'>" + "".join(
+            f"<li>{esc(x.get('oss') or 'OSS 未填')} · {esc(x.get('customer', ''))}：{esc(x.get('reason', ''))}</li>"
+            for x in qunverified) + "</ul>"
 
     allow = summary.get("allowance", [])
     per = {}
@@ -695,6 +763,7 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             ("省份", "province", 0), ("板卡类型 × 数量", "boards", 0), ("OSS", "oss", 0), ("备注", "memo", 0)],
             lambda r: {"进行中": "g", "已确认排期": "b"}.get(r["sec"], "n"))),
         det("d-check", "现场收尾检查", f"{ck_fail + ck_warn} / {len(checks)}", check_body),
+        det("d-qing-so", "Qing 漏创 Onsite SO", f"{len(qmissing)} 个", qso_body),
         det("d-so", "未关 Onsite SO", len(so_rows), so_body),
         det("d-allow", "出差补贴", f"{sum(r['days'] for r in allow)} 天", allow_body),
         det("d-change", "排班变更记录", f"近 7 天 {len(recent)} 处", change_body),
@@ -746,7 +815,7 @@ input{{font:inherit;padding:8px 14px;border-radius:10px;border:0;background:var(
 details{{background:var(--card);border-radius:14px;margin:10px 0;overflow:hidden}}
 summary{{list-style:none;display:flex;align-items:center;gap:10px;padding:16px 20px;cursor:pointer;font-size:17px;font-weight:600}}
 summary::-webkit-details-marker{{display:none}}summary span{{flex:1}}summary b{{font-weight:500;color:var(--ink2)}}
-summary::after{{content:"›";color:var(--n);font-size:22px;transition:transform .2s}}details[open] summary::after{{transform:rotate(90deg)}}
+summary::after{{content:"›";color:var(--n);font-size:22px;transition:transform .2s}}details[open] > summary::after{{transform:rotate(90deg)}}
 .tools{{display:flex;gap:20px;justify-content:flex-end;align-items:center;padding:0 20px 8px}}#chip{{margin-right:auto;font-size:13px;color:var(--ink2)}}
 .scroll{{overflow-x:auto;padding:0 8px 12px}}
 table{{border-collapse:collapse;width:100%;font-size:13px}}
@@ -778,6 +847,10 @@ button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hove
 .s button:focus-visible,.s a:focus-visible,button.v:focus-visible{{outline:2px solid var(--b);outline-offset:3px}}
 .why{{list-style:none;margin:4px 0 6px;padding:0 0 0 14px;border-left:2px solid var(--sep);color:var(--ink2)}}.why li{{margin:2px 0}}
 .why code{{font:600 12px ui-monospace,Consolas,monospace;color:var(--ink);margin-right:8px}}.why .mute{{margin-right:8px}}
+.ni-issues{{margin:4px 0 6px;background:none;border-radius:0}}
+.ni-issues > summary{{display:inline-flex;padding:2px 0;gap:6px;color:var(--blue);font-size:13px;font-weight:500}}
+.ni-issues > summary::after{{font-size:16px}}
+.ni-issues > summary:focus-visible{{outline:2px solid var(--b);outline-offset:3px}}
 #toast{{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);max-width:90vw;padding:10px 16px;border-radius:12px;background:rgba(29,29,31,.92);color:#fff;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s;word-break:break-all}}#toast.on{{opacity:1}}
 .notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
 .pks{{display:flex;flex-wrap:wrap;gap:8px;padding:0 20px 14px}}.pk{{display:flex;flex-direction:column;align-items:flex-start;padding:8px 14px;border-radius:12px;background:var(--fill);text-align:left}}
@@ -832,7 +905,7 @@ let tf='';const names={{sendNow:'立即送检',chase:'超期未回','book,bookOs
 function f(){{const q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('tbody tr').forEach(r=>{{const t=r.dataset.task||'';
 const ok=!tf||!t||tf.split(',').includes(t);r.hidden=!(ok&&r.textContent.toLowerCase().includes(q))}});
-if(q)document.querySelectorAll('details').forEach(d=>d.open=!!d.querySelector('tbody tr:not([hidden])'));
+if(q)document.querySelectorAll('details[id]').forEach(d=>d.open=!!d.querySelector('tbody tr:not([hidden])'));
 document.getElementById('chip').innerHTML=tf?'只看：'+names[tf]+' · <button class="link" onclick="go(\\'d-int\\',\\'\\')">显示全部</button>':''}}
 function go(id,t){{tf=t;const d=document.getElementById(id);d.open=true;f();d.scrollIntoView({{behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'}})}}
 function pw(b){{document.querySelectorAll('.pk').forEach(x=>x.setAttribute('aria-pressed',x===b));const w=b.dataset.w;
@@ -863,6 +936,7 @@ def main() -> int:
         now, cust, internal, matrix, summary, quality = build(conn, a.window_days, a.domestic_days, a.horizon_days)
         summary["onsite"] = load_onsite(conn)
         summary["onsite_check"] = load_onsite_check(conn)
+        summary["qing_so"] = load_qing_so_check(conn)
         summary["allowance"] = load_allowance(conn, date.today())
         summary["onsite_changes"] = load_onsite_changes(conn)
         summary["onsite_so"] = load_open(conn)
