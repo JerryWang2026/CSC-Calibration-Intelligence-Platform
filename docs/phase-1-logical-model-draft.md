@@ -83,7 +83,7 @@ erDiagram
 | 实体 | 草案字段 | 待确认 |
 | --- | --- | --- |
 | cert_document | 内部 ID、文件定位、内容摘要、版本、来源 ingestion_run | 文件夹结构、版本/更正处理 |
-| cert_parse_record | cert_document、提取 SN、提取日期、日期来源（文件名/内容）、提取位置、解析器版本、错误 | 文件名日期格式与是否即校准日期 |
+| cert_parse_record | cert_document、提取 SN、提取日期、日期来源（文件名/内容）、提取位置、解析器版本、错误 | 通用文件名日期与 Infineon Wuxi 证书内容日期两种解析规则 |
 | cert_task_link_candidate | cert_document、customer_cal_task、匹配依据、规则/解析版本 | 任务与证书数量关系（1:N / N:1） |
 | cert_task_link_decision | candidate、决定（确认/拒绝/撤销）、决定人、时间 | 撤销与更正业务规则；状态集合（证据不足/待确认/已确认完成） |
 

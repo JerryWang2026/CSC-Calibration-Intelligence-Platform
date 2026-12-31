@@ -13,7 +13,7 @@ ONEDRIVE_CANDIDATES = [
     Path.home() / "OneDrive - Emerson",
     Path.home() / "OneDrive",
 ]
-BORROW_REL = Path("00 General - TM-CSC Calibration team") / "01 BorrowList&Standards list 2026.xlsx"
+BORROW_REL = Path("00 General - TM-CSC Calibration team") / "01 BorrowList&Standards list.xlsx"
 CERT_REL = Path("01 Calibration Standard Reports of Calibration")
 
 

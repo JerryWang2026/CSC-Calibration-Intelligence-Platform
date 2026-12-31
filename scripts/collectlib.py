@@ -39,13 +39,34 @@ def fingerprint(path: Path) -> str:
     return f"{st.st_size}:{st.st_mtime_ns}"
 
 
+def copy_open_file(src: Path, dst: Path, attempts: int = 12, wait: float = 10.0) -> None:
+    """Copy a workbook that may be locked. Plain open() is denied while Excel holds it (Win32 CopyFile still works);
+    OneDrive briefly locks it exclusively while syncing a new version, so retry for a while before giving up."""
+    import shutil
+    import time
+    for i in range(attempts):
+        try:
+            shutil.copyfile(src, dst)
+            return
+        except PermissionError as e:
+            err = e
+            if os.name == "nt":
+                import ctypes
+                if ctypes.windll.kernel32.CopyFileW(str(src), str(dst), False):
+                    return
+                err = ctypes.WinError()
+        if i < attempts - 1:
+            time.sleep(wait)
+    raise err
+
+
 def unchanged_since_last_run(conn, code: str, fp: str) -> bool:
-    """True when the latest completed run of this source saw a file with the same fingerprint."""
+    """True only when the latest run succeeded with the same fingerprint."""
     with conn.cursor() as cur:
-        cur.execute("SELECT r.parameters::jsonb->>'fingerprint' FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id "
-                    "WHERE s.code = %s AND r.status LIKE 'completed%%' ORDER BY r.id DESC LIMIT 1", (code,))
+        cur.execute("SELECT r.parameters::jsonb->>'fingerprint', r.status FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id "
+                    "WHERE s.code = %s ORDER BY r.id DESC LIMIT 1", (code,))
         row = cur.fetchone()
-    return bool(row and row[0] == fp)
+    return bool(row and row[0] == fp and row[1] == "completed")
 
 
 def onedrive_root() -> Path:

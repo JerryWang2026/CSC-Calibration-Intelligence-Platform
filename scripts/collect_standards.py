@@ -7,7 +7,6 @@ The 'Calibration Date' sheet adds calibration records for known IDs.
 """
 import argparse
 import json
-import shutil
 import sys
 import tempfile
 from datetime import date, datetime
@@ -17,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
 
 NS = "CN-SHA"
-REL = Path("00 General - TM-CSC Calibration team") / "01 BorrowList&Standards list 2026.xlsx"
+REL = Path("00 General - TM-CSC Calibration team") / "01 BorrowList&Standards list.xlsx"
 
 
 def to_date(v):
@@ -38,7 +37,7 @@ def ingest(conn, xlsx: Path, fp: str):
     # copy first: the workbook is often open in Excel; never touch the original
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / "wb.xlsx"
-        shutil.copyfile(xlsx, tmp)
+        L.copy_open_file(xlsx, tmp)
         wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
         run = L.Run(conn, "standards_list", "excel", "Borrow List & Standards list workbook", {"file": xlsx.name, "fingerprint": fp})
 

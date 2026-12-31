@@ -6,15 +6,22 @@ Default rules (placeholder until the rule engine exists; window is NOT yet confi
   internal device: due = latest calibration_due; overdue when < today; 'due soon' within --window-days.
 """
 import argparse
+import functools
 import html
 import json
+import os
 import re
 import sys
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
+import i18n  # noqa: E402
+import onsite_mail as M  # noqa: E402
+import collect_safety  # noqa: E402
+import workload  # noqa: E402
 from collect_onsite_so import PAGE_URL as SO_URL, load_open  # noqa: E402
 
 SHANGHAI_ORG = "CSC"  # Shanghai rows carry Org=CSC in the APEX export (inferred from SO 5816163; the live fetch also filters Location=SHANGHAI)
@@ -206,12 +213,23 @@ def load_onsite_changes(conn):
     return {"since": since.astimezone() if since else None, "items": changes}
 
 
+# holidays.China 'public' also lists half-day holidays for some groups only; they are normal working days
+GROUP_HOLIDAYS = {"国际妇女节", "五四青年节", "六一儿童节", "建军节"}
+
+
 def statutory_holidays(years) -> dict[date, str]:
     """China statutory holiday days only: swapped rest days (休息日) and substitutes (补假) are left out,
-    because the make-up working days cancel them out."""
+    because the make-up working days cancel them out; group-only holidays (妇女节 etc.) are normal days."""
     import holidays  # pip install holidays
-    return {d: n for d, n in holidays.China(years=years, categories=("public",)).items()
-            if "休息日" not in n and "补假" not in n}
+    out = {}
+    for d, name in holidays.China(years=years, categories=("public",)).items():
+        names = [n.strip() for n in name.split(";")]
+        if any("休息日" in n or "补假" in n for n in names):
+            continue
+        real = [n for n in names if n not in GROUP_HOLIDAYS]
+        if real:
+            out[d] = "; ".join(real)
+    return out
 
 
 def load_allowance(conn, today: date):
@@ -450,8 +468,8 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     ws2.append(["Task", "Device ID", "SN", "Model", "Description", "Type", "Cal vendor", "Oversea vendor", "Last cal date", "Interval (mo)",
                 "Due", "Send date", "Days sent", "Relative", "MAT status", "Station", "Support cards", "Saving 2027", "Projection", "EOL", "Comments", "State"])
     for r in internal:
-        ws2.append([r["task"], r["dev"], r["sn"], r["model"], r["descr"], r["type"], r["vendor"], r["oversea"], r["cdate"], r["interval"],
-                    r["due"], r["sent"], r["sent_days"], r["rel"], r["mat"], r["station"], r["cards"], r["saving"], r["projection"], r["eol"], r["comments"], r["state"]])
+        ws2.append([i18n.translate(r["task"]), r["dev"], r["sn"], r["model"], r["descr"], r["type"], r["vendor"], r["oversea"], r["cdate"], r["interval"],
+                    r["due"], r["sent"], r["sent_days"], i18n.translate(r["rel"]), r["mat"], r["station"], r["cards"], r["saving"], r["projection"], r["eol"], r["comments"], r["state"]])
     red = PatternFill("solid", fgColor="F8CBAD")
     amber = PatternFill("solid", fgColor="FFE699")
     ws3 = wb.create_sheet("Matrix down")
@@ -477,14 +495,129 @@ def write_xlsx(path: Path, now, cust, internal, matrix):
     wb.save(path)
 
 
+@functools.lru_cache(maxsize=None)
+def china_calendar(first: int, last: int) -> tuple[frozenset, frozenset]:
+    """(days off, make-up working days) per the China State Council holiday schedule, years first..last."""
+    import holidays  # pip install holidays
+    off, work = set(), set()
+    for d, name in holidays.China(years=range(first, last + 1), categories=("public",)).items():
+        if any(n.strip() not in GROUP_HOLIDAYS for n in name.split(";")):
+            off.add(d)
+        work.update(date.fromisoformat(x) for x in re.findall(r"由 (\d{4}-\d{2}-\d{2}) 调休", name))
+    return frozenset(off), frozenset(work)
+
+
+def is_workday(d: date, cal: tuple[frozenset, frozenset]) -> bool:
+    off, work = cal
+    return d in work or (d.weekday() < 5 and d not in off)
+
+
+def customer_tat(dock: date | None, today: date) -> tuple[str, bool]:
+    """Working days since dock (dock day itself = 0): weekends and China statutory holidays skipped, 调休 days counted."""
+    if dock is None:
+        return "未填", False
+    if dock > today:
+        return "日期异常", False
+    cal = china_calendar(dock.year, today.year)
+    days = sum(is_workday(dock + timedelta(days=k), cal) for k in range(1, (today - dock).days + 1))
+    return (f"{days} · 预警" if days > 3 else str(days)), days > 3
+
+
+def load_inlab_workload(conn, today: date) -> dict:
+   """Reconstruct observed customer backlog tasks without inferring completion."""
+   with conn.cursor() as cur:
+       cur.execute("""
+           SELECT min(r.started_at), max(r.started_at), max(r.id)
+           FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id
+           WHERE s.code = 'customer_apex' AND r.status = 'completed'
+             AND EXISTS (SELECT 1 FROM customer_task_presence p WHERE p.ingestion_run_id = r.id)
+       """)
+       first, last, latest_id = cur.fetchone()
+       if latest_id is None:
+           return {"available": False, "rows": []}
+       cur.execute("""
+           SELECT DISTINCT ON (p.task_id)
+                  rr.source_locator, v.content, o.dock_date, o.dtg_days, o.observed_at,
+                  r.started_at, r.id = %s
+           FROM customer_task_presence p
+           JOIN ingestion_run r ON r.id = p.ingestion_run_id
+           JOIN data_source s ON s.id = r.data_source_id
+           JOIN source_record_version v ON v.id = p.source_record_version_id
+           JOIN raw_source_record rr ON rr.id = v.raw_source_record_id
+           LEFT JOIN customer_task_observation o
+             ON o.task_id = p.task_id AND o.source_record_version_id = p.source_record_version_id
+           WHERE s.code = 'customer_apex' AND r.status = 'completed'
+             AND v.content->>'Org' = %s
+           ORDER BY p.task_id, r.id DESC
+       """, (latest_id, SHANGHAI_ORG))
+       raw = cur.fetchall()
+   rows = []
+   for key, content, dock, dtg, observed, seen, current in raw:
+       if not isinstance(content, dict) or observed is None:
+           raise ValueError(f"Missing Inlab observation for {key}")
+       local_seen = seen.astimezone()
+       date_issue = "缺 Dock 日期" if dock is None else "Dock 日期在未来" if dock > today else ""
+       due = add_workdays(observed, float(dtg)).astimezone() if dtg is not None and dtg.is_finite() else None
+       rows.append({
+           "key": key, "model": board_model(content.get("PN Desc")), "sn": content.get("SN") or "",
+           "pn": content.get("Part Number") or "", "customer": content.get("Customer") or "",
+           "status": content.get("Service Status") or "", "tat": customer_tat(dock, local_seen.date())[0],
+           "dtg": str(dtg) if dtg is not None and dtg.is_finite() else "",
+           "dock": dock.isoformat() if dock else "", "date_issue": date_issue,
+           "due": due.strftime("%Y-%m-%d %H:%M") if due else "",
+           "observed": observed.astimezone().strftime("%Y-%m-%d %H:%M"),
+           "seen": local_seen.strftime("%Y-%m-%d %H:%M"), "current": current,
+       })
+   rows.sort(key=lambda r: (r["dock"], r["key"]), reverse=True)
+   return {"available": True, "first": first.astimezone().strftime("%Y-%m-%d %H:%M"),
+           "last": last.astimezone().strftime("%Y-%m-%d %H:%M"), "rows": rows}
+
+
+SOURCE_LABELS = {
+    "customer_apex": "客户 APEX",
+    "internal_apex": "内部 APEX",
+    "onsite_so": "现场 SO",
+    "standards_list": "标准清单",
+    "china_matrix": "Matrix",
+    "onsite_record": "现场排班",
+    "onsite_check": "现场检查",
+    "qing_so_check": "Qing 检查",
+}
+
+
+def load_source_times(conn):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT DISTINCT ON (s.code) s.code, r.started_at, r.status "
+            "FROM ingestion_run r JOIN data_source s ON s.id = r.data_source_id "
+            "WHERE s.code = ANY(%s) AND r.status LIKE 'completed%%' "
+            "ORDER BY s.code, r.id DESC", (list(SOURCE_LABELS),)
+        )
+        return {code: (started, status) for code, started, status in cur.fetchall()}
+
+
 def write_html(path: Path, now, cust, internal, matrix, summary, quality, window, domestic=15, horizon=90):
-    """Pyramid layout: one-sentence verdict -> three area cards -> details on demand (collapsed)."""
+    """Pyramid layout: one-sentence verdict -> area cards -> details on demand (collapsed)."""
     esc = html.escape
     loc = now.astimezone()
+    run_id = os.environ.get("CSC_REFRESH_RUN_ID", "")
+    source_times = summary.get("source_times", {})
+    source_text = []
+    for code, label in SOURCE_LABELS.items():
+        recorded = source_times.get(code)
+        if recorded:
+            started, status = recorded
+            value = started.astimezone().strftime("%Y-%m-%d %H:%M")
+            if status != "completed":
+                value += "（有错误）"
+        else:
+            value = "未记录"
+        source_text.append(f"<span>{esc(label)}：{esc(value)}</span>")
     onsite = summary.get("onsite", [])
     for r in cust:
         r["due_s"] = r["due"].astimezone().strftime("%Y-%m-%d %H:%M") if r["due"] else ""
         r["dtg_s"] = f"{r['dtg']}" if r["dtg"] is not None else ""
+        r["tat_s"], r["tat_warn"] = customer_tat(r["dock"], loc.date())
     mdown = [r for r in matrix if r["state"] != "ok"]
     ndown = sum(r["state"] == "overdue" for r in matrix)
     nexp = sum(r["state"] == "expired" for r in matrix)
@@ -584,6 +717,23 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         row("r" if ndown else "o" if nexp else "n", "Matrix 停机", ndown, "d-matrix", "",
             " · ".join(filter(None, [f"{nexp} 个停机窗口已过期，待确认" if nexp else "", f"另有 {npart} 个部分停机" if npart else ""]))),
     ])
+    safety = summary.get("safety") or {}
+    snapshot = safety.get("snapshot")
+    attempt = safety.get("last_attempt") or {}
+    if snapshot:
+        incomplete = snapshot["incomplete"]
+        complete = snapshot["complete"]
+        safety_time = datetime.fromisoformat(snapshot["at"]).astimezone().strftime("%Y-%m-%d %H:%M")
+        safety_note = f"上次成功同步：{safety_time}"
+        if attempt.get("ok") is False:
+            safety_note += " · 最近同步失败，数据可能过期"
+        safety_card = (row("r" if incomplete else "g", "未完成", len(incomplete), "d-safety-open", "", "需要跟进的任务")
+                       + row("g", "已完成", len(complete), "d-safety-done", "", "Cority 已完成的任务"))
+    else:
+        incomplete, complete = [], []
+        safety_note = "最近同步失败，请登录后重试" if attempt.get("ok") is False else "尚未同步，请登录 Cority"
+        safety_card = (row("n", "未完成", "—", "d-safety-open")
+                       + row("n", "已完成", "—", "d-safety-done"))
     q_issues = (len(quality["active_blank"]) + len(quality["missing_due"]) + quality["missing_id"] + len(quality["dup_id"])
                 + len(quality["bad_date"]) + len(quality["sent_future"]) + len(quality["stale_sent"]) + len(quality["note_deactive"]))
 
@@ -596,6 +746,10 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             for i, (_, k, x) in enumerate(cols):
                 dot = f"<i class='dot {sev(r)}'></i>" if i == 0 else ""
                 val = esc(str(r[k])) if r[k] is not None else ""
+                if tid == "t-cust" and k == "tat_s":
+                    dock = r["dock"].isoformat() if r["dock"] else ""
+                    tds.append(f"<td class='tat{' red' if r['tat_warn'] else ''}' data-dock='{esc(dock, quote=True)}'>{val}</td>")
+                    continue
                 tds.append(f"<td class='{'x' if x else ''}'>{dot}{val}</td>")
             trs.append(f"<tr data-task='{r.get('tk', '')}'>{''.join(tds)}</tr>")
         body = "".join(trs)
@@ -624,9 +778,11 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
     def det(did, title_, count, body):
         return f"<details id='{did}'><summary><span>{esc(title_)}</span><b>{count}</b></summary>{body}</details>"
 
-    STEP_ORDER = ["OSS 编号", "服务器文件夹", "01 发货清单", "02 DUT 清单", "03 标准核查", "04 温湿度", "05 证书", "06 校准数据", "SharePoint 归档", "NI 网站"]
+    STEP_ORDER = ["OSS 编号", "服务器文件夹", "01 发货清单", "01 CK-001 版本", "02 DUT 清单", "02 FM-002 版本", "02 FM-003 版本",
+                  "03 标准核查", "04 温湿度", "05 证书", "06 校准数据", "SharePoint 归档", "NI 网站"]
     SHORT = {"服务器文件夹": "文件夹", "01 发货清单": "01 发货", "02 DUT 清单": "02 DUT", "03 标准核查": "03 核查",
-             "06 校准数据": "06 数据", "SharePoint 归档": "SharePoint", "NI 网站": "NI 网站", "OSS 编号": "OSS", "05 证书": "05 证书", "DUT 清单": "02 DUT"}
+             "06 校准数据": "06 数据", "SharePoint 归档": "SharePoint", "NI 网站": "NI 网站", "OSS 编号": "OSS", "05 证书": "05 证书", "DUT 清单": "02 DUT",
+             "01 CK-001 版本": "CK-001", "02 FM-002 版本": "FM-002", "02 FM-003 版本": "FM-003"}
     mark = {"ok": "✓", "warn": "!", "fail": "✕", "wait": "…"}
     verdict = {"ok": "全部通过", "warn": "需要留意", "fail": "有缺漏", "wait": "准备中"}
     sevc = {"ok": "g", "warn": "o", "fail": "r", "wait": "n"}
@@ -661,6 +817,31 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             detail = f"<ul class='why'>{items}</ul>" if items else ""
         return f"<li><b>{esc(s['name'])}</b>{esc(s['msg'])}{detail}</li>"
 
+    mail_log = M.read_log()
+    mail_last = M.latest_by_job(mail_log)
+
+    def mail_bar(c):
+        key = M.job_key(c)
+        if not key:
+            return ""
+        last, open_ = mail_last.get(key), bool(M.problems(c))
+        times = sum(1 for e in mail_log if e["oss"] == key and e.get("sent"))
+        rec = ""
+        if last and last.get("sent"):
+            rec = f"<span class='sent'>✓ 已发送 {esc(last['sent'][5:16].replace('T', ' '))} → {esc('、'.join(last['to']) or '未填收件人')}</span>"
+            if times > 1:
+                rec += f"<span class='mute'>共发过 {times} 次</span>"
+            if open_ and last.get("digest") != M.digest(c):
+                rec += "<span class='chg'>发送后问题有变化</span>"
+        elif last:
+            rec = f"<span class='mute'>草稿 {esc(last['created'][5:16].replace('T', ' '))} 已生成，还没发出</span>"
+        btn = ""
+        if open_:
+            label = "、".join(M.owner_names(c.get("who")))
+            btn = (f"<a class='mailbtn' href='csc-mail:{key}' onclick='mailed()' "
+                   f"title='生成 Outlook 草稿：问题明细 + 卡片截图，抄送我'>✉ 发给 {esc(label or '负责人')}</a>")
+        return f"<div class='mailbar'>{btn}{rec}</div>" if btn or rec else ""
+
     def check_item(c):
         by = {s["name"]: s for s in c["steps"]}
         order = STEP_ORDER + [n for n in by if n not in STEP_ORDER]  # older runs used other names
@@ -673,12 +854,14 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         v_html = (f"<button type='button' class='v {sevc[c['status']]}' data-p='{unc(c['path'])}' onclick='op(this)' "
                   f"title='复制路径：{unc(c['path'])}'>{v} ›</button>"
                   if c.get("path") else f"<em class='v {sevc[c['status']]}'>{v}</em>")
-        return (f"<article class='ck'><header><i class='dot {sevc[c['status']]}'></i><strong>{esc(c['customer'])}</strong>"
+        return (f"<article class='ck' data-mail='{esc(M.job_key(c))}'><header><i class='dot {sevc[c['status']]}'></i><strong>{esc(c['customer'])}</strong>"
                 f"<span class='mute'>{esc(' · '.join(filter(None, [c.get('who'), when, c['oss']])))}</span>{v_html}</header>"
-                f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}</article>")
+                f"<ol class='steps'>{steps}</ol>{f'<ul class=notes>{notes}</ul>' if notes else ''}{mail_bar(c)}</article>")
 
-    check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → 01 发货清单 → 02 DUT 清单 → 03 标准核查（before / during / after 至少 3 份）"
+    check_body = ("<p class='empty'>按 onsite checklist 逐项核对：OSS 编号 → 服务器文件夹 → 01 发货清单 → CK-001 版本 → 02 DUT 清单 → FM-002 / FM-003 版本"
+                  " → 03 标准核查（before / during / after 至少 3 份）"
                   " → 04 温湿度 → 05 证书齐全 → 06 校准数据 → SharePoint 归档 → NI 网站（证书 SN 和校准日期能在 sine.ni.com 查到）。"
+                  "表单版本按 Global 模板的修订记录核对：只有任务开始时新版已生效、却还在用旧版才提醒。"
                   "结束 5 天后仍缺的才提醒，之前算准备中；fail 的板卡不出证书，不算缺。点状态或步骤会复制文件夹路径，Win+R 粘贴回车即可打开。</p>"
                   + "".join(check_item(c) for c in checks)) if checks else \
         "<p class='empty'>还没有检查结果。运行 scripts/check_onsite.py 生成。</p>"
@@ -755,7 +938,15 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
                   "<p class='empty'>" + (f"{so_checked.astimezone():%Y-%m-%d %H:%M} 查询：没有未关闭的 onsite SO。" if so_checked
                                          else "还没有抓取过。运行 scripts/collect_onsite_so.py --fetch。") + "</p>"))
 
+    def safety_body(records):
+        if not snapshot:
+            return "<p class='empty'>尚无 Cority 数据，请刷新并完成登录。</p>"
+        rows = [{"kind": item[0], "description": " · ".join(item[1:])} for item in records]
+        return table(rows, [("类型", "kind", 0), ("任务内容", "description", 0)], lambda _: "n")
+
     details = "".join([
+        det("d-safety-open", "安全：未完成任务", len(incomplete) if snapshot else "—", safety_body(incomplete)),
+        det("d-safety-done", "安全：已完成任务", len(complete) if snapshot else "—", safety_body(complete)),
         det("d-int", "内部设备待办", len(internal),
             "<div class='tools'><span id='chip'></span><button class='link' onclick='cols()' id='colbtn'>显示全部列</button>"
             "<button class='link' onclick='csv()'>导出 CSV</button></div>" + table(internal, int_cols, sec_int, "t-int")),
@@ -768,7 +959,8 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
         det("d-allow", "出差补贴", f"{sum(r['days'] for r in allow)} 天", allow_body),
         det("d-change", "排班变更记录", f"近 7 天 {len(recent)} 处", change_body),
         det("d-cust", "客户板卡任务", len(cust), table(cust, [("任务键", "key", 0), ("型号", "model", 0), ("SN", "sn", 0), ("料号", "pn", 0), ("客户", "customer", 0), ("状态", "status", 0),
-            ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)], lambda r: "r" if r["state"] == "overdue" else "o")),
+            ("TAT(工作日)", "tat_s", 0), ("DTG(天)", "dtg_s", 0), ("Dock", "dock", 0), ("到期", "due_s", 0)],
+            lambda r: "r" if r["state"] == "overdue" else "o", "t-cust")),
         det("d-matrix", "Matrix 停机", len(mdown), table(mdown, [("Booking Class", "bc", 0), ("PN", "pn", 0), ("Down ratio", "ratio", 0),
             ("开始", "start", 0), ("结束", "end", 0), ("原因", "reason", 0), ("备注", "note", 0)],
             lambda r: {"overdue": "r", "expired": "n"}.get(r["state"], "o"))),
@@ -777,8 +969,10 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
             f"<tbody>{sched}</tbody></table></div>" + ("" if sched else "<p class='empty'>未来没有需要送校的设备。</p>")),
         det("d-quality", "数据体检", q_issues, f"<ul class='q'>{qual}</ul>"),
     ])
-    weekday = "一二三四五六日"[loc.weekday()]
     devjson = json.dumps(summary.get("devices", []), ensure_ascii=False).replace("</", "<\\/")
+    cal_years = [r["dock"].year for r in cust if r.get("dock")] + [loc.year]
+    off, work = china_calendar(min(cal_years), loc.year + 1)  # +1: the page stays open across New Year
+    caljson = json.dumps({"off": sorted(d.isoformat() for d in off), "work": sorted(d.isoformat() for d in work)})
     doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CSC 校准看板</title>
 <style>
@@ -789,14 +983,17 @@ def write_html(path: Path, now, cust, internal, matrix, summary, quality, window
 *{{box-sizing:border-box}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.47 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI","Microsoft YaHei UI",sans-serif;
 -webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}}
-main{{max-width:1080px;margin:0 auto;padding:56px 24px 96px}}
+main{{max-width:1440px;margin:0 auto;padding:56px 24px 96px}}
 button{{font:inherit;color:inherit;background:none;border:0;cursor:pointer}}
 :focus-visible{{outline:3px solid var(--blue);outline-offset:2px;border-radius:8px}}
 .eyebrow{{display:flex;justify-content:space-between;align-items:center;color:var(--ink2);font-size:14px;font-weight:500}}
+.refresh-info{{margin:8px 0 0;font-size:13px;color:var(--ink2)}}
+.refresh-info strong{{color:var(--ink)}}.refresh-info .warning{{color:var(--r)}}
+.source-times{{display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:3px;font-size:12px}}
 h1{{font-size:clamp(32px,5vw,48px);line-height:1.08;letter-spacing:-.015em;font-weight:700;margin:8px 0 12px}}
 .lede{{font-size:21px;line-height:1.38;color:var(--ink2);margin:0 0 40px;max-width:720px}}
 .link{{color:var(--blue);font-size:14px;padding:4px 0}}.link:hover{{text-decoration:underline}}
-.grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}}
+.grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}}
 .card{{background:var(--card);border-radius:18px;padding:20px 20px 8px;box-shadow:0 1px 2px rgba(0,0,0,.04)}}
 .card h2{{font-size:13px;font-weight:600;color:var(--ink2);margin:0 0 6px;letter-spacing:.02em}}
 .row{{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;padding:8px 4px;border-top:1px solid var(--sep);text-align:left;border-radius:0}}
@@ -824,6 +1021,7 @@ td{{padding:9px 12px;border-bottom:1px solid var(--sep);vertical-align:top}}tr:l
 td:first-child{{white-space:nowrap}}td .dot{{margin-right:8px}}tbody tr:hover{{background:var(--fill)}}
 table:not(.all) .x{{display:none}}
 .empty,.q{{color:var(--ink2);padding:0 20px 16px;margin:0}}.q li{{margin:4px 0 4px 18px}}
+@media (max-width:1200px){{.grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
 @media (max-width:860px){{.grid{{grid-template-columns:1fr}}main{{padding-top:32px}}.lede{{font-size:18px}}input{{width:100%}}}}
 .find{{margin:-16px 0 32px}}.find input{{width:100%;max-width:560px;padding:12px 16px;font-size:17px;border-radius:12px;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.06)}}
 #dres{{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px;margin-top:16px}}#dres:empty{{display:none}}
@@ -853,16 +1051,23 @@ button.v{{all:unset;font-size:13px;font-weight:600;cursor:pointer}}button.v:hove
 .ni-issues > summary:focus-visible{{outline:2px solid var(--b);outline-offset:3px}}
 #toast{{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);max-width:90vw;padding:10px 16px;border-radius:12px;background:rgba(29,29,31,.92);color:#fff;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s;word-break:break-all}}#toast.on{{opacity:1}}
 .notes{{margin:8px 0 0;padding:0 0 0 2px;list-style:none;font-size:13px}}.notes li{{margin:3px 0}}.notes b{{font-weight:600;margin-right:8px}}
+.mailbar{{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin-top:10px;font-size:13px}}
+.mailbtn{{color:#fff;background:var(--blue);border-radius:980px;padding:5px 14px;text-decoration:none;font-weight:600}}.mailbtn:hover{{opacity:.85}}
+.mailbar .sent{{color:var(--g);font-weight:600}}.mailbar .chg{{color:var(--o);font-weight:600}}.mailbar .mute{{flex:none}}
 .pks{{display:flex;flex-wrap:wrap;gap:8px;padding:0 20px 14px}}.pk{{display:flex;flex-direction:column;align-items:flex-start;padding:8px 14px;border-radius:12px;background:var(--fill);text-align:left}}
 .pk b{{font-size:15px;font-weight:600}}.pk small{{font-size:12px;color:var(--ink2)}}.pk:hover{{box-shadow:inset 0 0 0 1px var(--sep)}}
 .pk[aria-pressed=true]{{background:var(--blue);color:#fff}}.pk[aria-pressed=true] small{{color:rgba(255,255,255,.85)}}
 th.n,td.n{{text-align:right;white-space:nowrap}}
 .red{{color:var(--r);font-weight:600}}#t-change tr.g1 td{{border-top:1px solid var(--sep)}}#t-change td{{border-bottom:0}}
+.tat{{white-space:nowrap}}
 #t-change del{{color:var(--ink2)}}#t-change tr.m td:nth-child(n+4){{color:var(--r)}}#t-change tr.m del{{color:color-mix(in srgb,var(--r) 60%,transparent)}}
 @media (prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
 </style>
-<main data-gen="{loc:%Y%m%d%H%M%S}">
-<div class="eyebrow"><span>{loc.month}月{loc.day}日 星期{weekday} · {loc:%H:%M} 更新</span><span><a class="link" href="csc-refresh:run" onclick="rf()" id="rfb">刷新数据</a> · <button class="link" onclick="copySum()" id="cp">复制摘要</button></span></div>
+<main data-gen="{loc:%Y%m%d%H%M%S}" data-refresh-run="{esc(run_id, quote=True)}">
+<div class="eyebrow"><span>看板生成：{loc:%Y-%m-%d %H:%M}</span><span><a class="link" href="csc-refresh:run" onclick="rf()" id="rfb">刷新数据</a> · <a class="link" href="logs.html">运行日志</a> · <button class="link" id="lang" data-noi18n>English</button> · <button class="link" onclick="copySum()" id="cp">复制摘要</button></span></div>
+<div class="refresh-info"><strong id="refresh-state" aria-live="polite">刷新状态未知 · 当前显示已生成数据</strong>
+<div class="source-times"><span>最近入库（文件未变可能较早）：</span>{''.join(source_text)}</div></div>
+<iframe id="refresh-monitor" title="刷新状态监视" hidden></iframe>
 <h1>{esc(title)}</h1>
 <p class="lede">{esc(''.join(lede))}</p>
 <div class="find"><input id="dq" type="search" placeholder="查找仪表：输入设备 ID、SN 或型号（按 / 聚焦）" oninput="find()" aria-label="按设备 ID 查找仪表" autocomplete="off">
@@ -871,25 +1076,80 @@ th.n,td.n{{text-align:right;white-space:nowrap}}
 <section class="card"><h2>设备维护</h2>{dev_card}<p class="foot">共 {summary['active']} 台在管设备 · <button class="link" onclick="go('d-sched','')">{horizon} 天送校排期</button></p></section>
 <section class="card"><h2>现场校准</h2>{site_card}<p class="foot"><button class="link" onclick="go('d-allow','')">出差补贴：按员工查看每个 OSS 的天数</button><br>{change_foot}</p></section>
 <section class="card"><h2>实验室校准</h2>{biz_card}<p class="foot"><button class="link" onclick="go('d-quality','')">数据体检：{q_issues} 项待修正</button></p></section>
+<section class="card"><h2>安全 KPI</h2>{safety_card}<p class="foot"><a class="link" href="{esc(collect_safety.URL, quote=True)}" target="_blank" rel="noopener">打开 Cority My Tasks</a><br>{esc(safety_note)}</p></section>
 </div>
 <div class="more"><h2>明细</h2><input id="q" type="search" placeholder="搜索 SN、设备 ID、客户、vendor" oninput="f()" aria-label="搜索明细"></div>
 {details}
 </main>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
+function updateTat(){{
+const CAL={caljson},OFF=new Set(CAL.off),WORK=new Set(CAL.work);
+const now=new Date(),today=Date.UTC(now.getFullYear(),now.getMonth(),now.getDate());
+document.querySelectorAll('#t-cust td.tat').forEach(cell=>{{
+const dock=cell.dataset.dock;
+if(!dock){{cell.textContent='未填';cell.classList.remove('red');return}}
+const parts=dock.split('-').map(Number),start=Date.UTC(parts[0],parts[1]-1,parts[2]);
+if(start>today){{cell.textContent='日期异常';cell.classList.remove('red');return}}
+let days=0;
+for(let t=start+86400000;t<=today;t+=86400000){{
+const d=new Date(t),iso=d.toISOString().slice(0,10),wd=d.getUTCDay();
+if(WORK.has(iso)||(wd>0&&wd<6&&!OFF.has(iso)))days++
+}}
+cell.textContent=days>3?days+' · 预警':String(days);
+cell.classList.toggle('red',days>3);
+}})}}
+updateTat();setInterval(updateTat,60000);
 function op(el){{const p=el.dataset.p,t=document.getElementById('toast');
 const done=()=>{{t.textContent='已复制：'+p+'  —  Win+R 或资源管理器地址栏粘贴，回车打开';t.classList.add('on');clearTimeout(op.h);op.h=setTimeout(()=>t.classList.remove('on'),4000)}};
 const fb=()=>{{const a=document.createElement('textarea');a.value=p;document.body.append(a);a.select();document.execCommand('copy');a.remove();done()}};
 navigator.clipboard?navigator.clipboard.writeText(p).then(done,fb):fb()}}
 function say(m,ms){{const t=document.getElementById('toast');t.textContent=m;t.classList.add('on');clearTimeout(op.h);if(ms)op.h=setTimeout(()=>t.classList.remove('on'),ms)}}
-const GEN=document.querySelector('main').dataset.gen;
-function rf(){{sessionStorage.rf=JSON.stringify({{gen:GEN,t:Date.now()}});rfWait()}}
-function rfWait(){{const s=JSON.parse(sessionStorage.rf||'null');if(!s)return;
-if(s.gen!==GEN){{delete sessionStorage.rf;say('已刷新为最新数据',4000);return}}
-const min=(Date.now()-s.t)/60000;
-if(min>15){{delete sessionStorage.rf;say('15 分钟内没有新数据：检查 .local\\\\logs 里最新的日志；首次使用需先运行 scripts\\\\install_refresh.ps1',0);return}}
-document.getElementById('rfb').textContent='刷新中…';say('正在后台刷新全部数据，约 3–5 分钟，完成后页面自动更新',0);setTimeout(()=>location.reload(),20000)}}
-rfWait();
+function mailed(){{say('正在生成 Outlook 草稿（约 10 秒）。检查后点发送；发出后会自动记录，刷新本页即可看到。首次使用需先运行 scripts\\\\install_refresh.ps1',8000)}}
+const monitor=document.getElementById('refresh-monitor'),stateEl=document.getElementById('refresh-state');
+const pageRun=document.querySelector('main').dataset.refreshRun;let currentStatus=null,pendingRefresh=null,lastStatus=0,ignoredId=null,ignoreFirst=false;
+const failedNames={{customer_apex:'客户 APEX',internal_apex:'内部 APEX',onsite_so:'现场 SO',standards:'标准清单',
+matrix:'Matrix',onsite:'现场排班',onsite_check:'现场检查',qing_so_check:'Qing 检查',mail_sync:'邮件同步',report:'看板生成'}};
+function showRefresh(text,warning){{if(stateEl.textContent!==text)stateEl.textContent=text;stateEl.classList.toggle('warning',warning)}}
+function rf(){{
+if(currentStatus&&currentStatus.state==='running')return;
+pendingRefresh={{id:currentStatus?currentStatus.id:null,at:Date.now()}};
+ignoredId=null;ignoreFirst=false;
+showRefresh('正在启动刷新 · 当前显示上次数据',true)
+}}
+addEventListener('message',e=>{{
+const s=e.data;if(e.source!==monitor.contentWindow||!s||s.channel!=='csc-refresh-status'||!s.id)return;
+lastStatus=Date.now();
+if(pendingRefresh&&pendingRefresh.id===null&&s.state!=='running'){{pendingRefresh.id=s.id;return}}
+if(pendingRefresh&&s.id===pendingRefresh.id)return;
+if(ignoreFirst){{ignoredId=s.id;ignoreFirst=false;return}}
+if(ignoredId&&s.id===ignoredId)return;
+ignoredId=null;
+pendingRefresh=null;currentStatus=s;
+if(s.state==='running'){{
+const age=Date.now()-Date.parse(s.started);
+showRefresh(!Number.isFinite(age)||age < -300000||age>3600000?'刷新状态未确认 · 请检查运行日志':'正在刷新 · 当前显示上次数据',true);return
+}}
+if(s.generated&&s.id!==pageRun){{
+const key='csc-reloaded-'+s.id;
+if(!sessionStorage.getItem(key)){{sessionStorage.setItem(key,'1');location.reload();return}}
+showRefresh('刷新结果与当前看板不一致 · 请手动刷新或检查日志',true);return
+}}
+const at=s.finished?new Date(s.finished).toLocaleString('zh-CN',{{hour12:false}}):'时间未知';
+if(s.state==='success'&&s.generated)showRefresh('最近刷新完成：'+at,false);
+else if(s.state==='partial'&&s.generated)showRefresh('部分刷新：'+at+' · 未重新采集 APEX',true);
+else if(s.state==='unknown')showRefresh('尚无完整刷新结果 · 请参考各来源入库时间',true);
+else showRefresh('刷新未完成 · 当前数据可能过期 · '+(s.failed||[]).map(x=>failedNames[x]||x).join('、'),true)
+}});
+function pollRefresh(){{
+if(pendingRefresh&&Date.now()-pendingRefresh.at>30000){{
+ignoredId=pendingRefresh.id;ignoreFirst=ignoredId===null;pendingRefresh=null;
+showRefresh('未检测到刷新启动 · 当前显示上次数据',true)
+}}
+if(lastStatus&&Date.now()-lastStatus>20000)showRefresh('刷新状态未确认 · 当前显示已生成数据',true);
+monitor.src='refresh-status.html?t='+Date.now()
+}}
+pollRefresh();setInterval(pollRefresh,5000);
 const DEV={devjson};
 function find(){{const q=document.getElementById('dq').value.trim().toLowerCase(),out=document.getElementById('dres');out.textContent='';if(!q)return;
 const id=DEV.filter(d=>d.id.toLowerCase()===q),part=DEV.filter(d=>d.id.toLowerCase()!==q&&(d.id+' '+d.f.map(x=>x[1]).join(' ')).toLowerCase().includes(q));
@@ -915,11 +1175,20 @@ document.getElementById('colbtn').textContent=t.classList.contains('all')?'收�
 function csv(){{const rows=[...document.querySelectorAll('#t-int tr')].filter(r=>!r.hidden).map(r=>[...r.children].map(c=>'"'+c.textContent.replace(/"/g,'""')+'"').join(','));
 const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+rows.join('\\r\\n')],{{type:'text/csv'}}));
 a.download='internal-devices-{loc:%Y%m%d}.csv';a.click()}}
-function copySum(){{const s={json.dumps(share, ensure_ascii=False)};const b=document.getElementById('cp');
+function copySum(){{const s=T({json.dumps(share, ensure_ascii=False)});const b=document.getElementById('cp');
 const ok=()=>{{b.textContent='已复制';setTimeout(()=>b.textContent='复制摘要',1500)}};
-if(navigator.clipboard)navigator.clipboard.writeText(s).then(ok,()=>prompt('复制摘要',s));else prompt('复制摘要',s)}}
-</script></html>"""
-    path.write_text(doc, encoding="utf-8")
+if(navigator.clipboard)navigator.clipboard.writeText(s).then(ok,()=>prompt(T('复制摘要'),s));else prompt(T('复制摘要'),s)}}
+</script>{i18n.script()}</html>"""
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         suffix=".tmp", delete=False) as out:
+            temp = Path(out.name)
+            out.write(doc)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -940,9 +1209,44 @@ def main() -> int:
         summary["allowance"] = load_allowance(conn, date.today())
         summary["onsite_changes"] = load_onsite_changes(conn)
         summary["onsite_so"] = load_open(conn)
+        summary["source_times"] = load_source_times(conn)
+        try:
+            summary["safety"] = collect_safety.load_state()
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            print(f"Cority state could not be loaded: {e}", file=sys.stderr)
+            summary["safety"] = {"last_attempt": {"ok": False}}
+        try:
+            import findings
+            check_history = findings.load_history(conn, datetime.now() - timedelta(days=366))
+        except Exception as e:  # the log page must never block the dashboard
+            print(f"check history not loaded: {e}", file=sys.stderr)
+            check_history = []
+        try:
+            workload_data = workload.load(conn, now.astimezone().date())
+        except (psycopg.Error, ValueError, TypeError) as e:
+            print(f"monthly workload could not be loaded: {e}", file=sys.stderr)
+            conn.rollback()
+            workload_data = {"available": False, "sources": {}, "rows": []}
+        if workload_data["available"]:
+            try:
+                workload.attach_actuals(conn, workload_data, now.astimezone().date())
+            except (psycopg.Error, ValueError, TypeError, OSError) as e:
+                print(f"onsite actual quantities could not be loaded: {e}", file=sys.stderr)
+                conn.rollback()
+        try:
+            workload_data["inlab"] = load_inlab_workload(conn, now.astimezone().date())
+        except (psycopg.Error, ValueError, TypeError, OverflowError) as e:
+            print(f"Inlab workload could not be loaded: {e}", file=sys.stderr)
+            conn.rollback()
+            workload_data["inlab"] = {"available": False, "rows": []}
     stamp = now.astimezone().strftime("%Y%m%d")
     write_xlsx(a.out / f"calibration-report-{stamp}.xlsx", now, cust, internal, matrix)
     write_html(a.out / "dashboard.html", now, cust, internal, matrix, summary, quality, a.window_days, a.domestic_days, a.horizon_days)
+    try:
+        import runlog
+        runlog.write_logs(a.out, M.read_log(), checks=check_history, workload_data=workload_data)
+    except Exception as e:  # the log page must never block the dashboard
+        print(f"logs.html not written: {e}", file=sys.stderr)
     print(f"customer={len(cust)} internal={len(internal)} matrix_down={sum(r['state'] == 'overdue' for r in matrix)} -> {a.out}")
     return 0
 

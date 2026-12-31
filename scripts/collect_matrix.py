@@ -5,7 +5,6 @@ Confirmed: Down ratio == 100 means the matrix is down. Each run stores a full sn
 """
 import argparse
 import json
-import shutil
 import sys
 import tempfile
 from datetime import date, datetime
@@ -31,21 +30,11 @@ def to_ratio(v):
         return None
 
 
-def copy_open_file(src: Path, dst: Path):
-    """Plain open() is denied while Excel holds the workbook; the Win32 CopyFile call still succeeds."""
-    try:
-        shutil.copyfile(src, dst)
-    except PermissionError:
-        import ctypes
-        if not ctypes.windll.kernel32.CopyFileW(str(src), str(dst), False):
-            raise ctypes.WinError()
-
-
 def ingest(conn, xlsx: Path, fp: str):
     import openpyxl
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / "wb.xlsx"
-        copy_open_file(xlsx, tmp)
+        L.copy_open_file(xlsx, tmp)
         wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
         run = L.Run(conn, "china_matrix", "excel", "China Matrix workbook, Cal Matrix sheet", {"file": xlsx.name, "fingerprint": fp})
         down = 0

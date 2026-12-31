@@ -6,9 +6,12 @@ For every started job in the onsite record (completed + in progress):
   2 Server folder  a folder named ...OSS-<n>... exists under the onsite server
   01 / 04 / 06     '01 Shipped equipment', '04 Temp and Humidity', '06 cal data' each hold at least one file
   02 DUT list      '02 DUT equipment list' holds the Daily Report with the calibrated SNs
+  CK/FM versions   CK-001 (01), FM-002 Daily Report and FM-003 Failure Report (02, when present) are not older than the
+                   revision in force on the job's start date, per the Global template's revision history table
   03 Verify log    '03 Standard verify log' holds at least 3 files (before / during / after)
   05 Cal certs     every SN in the DUT list has a file under '05 Cal cert' (any subfolder)
-  NI website     every NI-format cert (customer_SN_date.pdf) shows the same SN + cal date on sine.ni.com
+  NI website     every NI-format cert (customer_SN_date.pdf) and MP300 cert ('<SN> - <serial>_Certificate.pdf',
+                 dated by the DUT list's Cal Date) shows the same SN + cal date on sine.ni.com
   SharePoint     the same folder is archived in OneDrive '* TM-GSGC Records Management - <year>' with the same PDF certs
 Results are stored per OSS as source records (data source 'onsite_check'); the report reads the latest run.
 Daily Report contents are cached by file size+mtime in .local/cache so unchanged workbooks are not re-read.
@@ -24,11 +27,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
-from collect_matrix import copy_open_file  # noqa: E402
+import archive_sync  # noqa: E402
+from collectlib import copy_open_file  # noqa: E402
 from collect_onsite import current_fy  # noqa: E402
 
 SERVER_ROOT = r"\\cn-sha-mfgtest\csc\Calibration onsite activity\02 Non-Napa Cal Certs"
 ARCHIVE_GLOB = "*TM-GSGC Records Management - *"
+TEMPLATE_DIR = Path.home() / "Emerson" / "TM-GSGC Records Management - Global"
 CACHE = L.ROOT / ".local" / "cache" / "dut_lists.json"
 RANK = {"ok": 0, "wait": 1, "warn": 2, "fail": 3}
 
@@ -137,8 +142,18 @@ def diagnose(sn: str, cert_names: list[str], folder: Path) -> str:
     return "05 Cal cert 里没有相近的文件名，证书可能还没出或没上传"
 
 
+def parse_day(text: str) -> str:
+    """'2025-10-09 00:00:00' / '09-Oct-25' / '09-Oct-2025' -> '2025-10-09'; '' when not a date."""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d-%b-%y", "%d-%b-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
 def sheet_table(ws) -> tuple[set[str], list[dict]]:
-    """(OSS numbers in the sheet's 'Document ID', SN rows under the 'No. | Model | SN | Status' header)."""
+    """(OSS numbers in the sheet's 'Document ID', SN rows under the 'No. | Model | SN | Status | Cal Date' header)."""
     ids, rows, cols = set(), [], None
     for r in ws.iter_rows(values_only=True):
         cells = [L.clean(x) for x in r]
@@ -150,7 +165,8 @@ def sheet_table(ws) -> tuple[set[str], list[dict]]:
             no_i = next((i for i, c in enumerate(low) if c in ("no.", "no", "#")), None)
             if sn_i is not None and no_i is not None:
                 cols = (sn_i, next((i for i, c in enumerate(low) if c in ("model", "type")), None),
-                        next((i for i, c in enumerate(low) if c == "status"), None), no_i)
+                        next((i for i, c in enumerate(low) if c == "status"), None), no_i,
+                        next((i for i, c in enumerate(low) if c in ("cal date", "calibration date")), None))
             continue
         no = cells[cols[3]] if cols[3] < len(cells) else ""
         if not re.fullmatch(r"\d+(\.0)?", no):
@@ -158,7 +174,8 @@ def sheet_table(ws) -> tuple[set[str], list[dict]]:
         get = lambda i: cells[i] if i is not None and i < len(cells) else ""  # noqa: E731
         sn = get(cols[0])
         if sn:
-            rows.append({"sn": sn[:-2] if sn.endswith(".0") else sn, "model": get(cols[1]), "status": get(cols[2])})
+            rows.append({"sn": sn[:-2] if sn.endswith(".0") else sn, "model": get(cols[1]), "status": get(cols[2]),
+                         "cal": parse_day(get(cols[4]))})
     return ids, rows
 
 
@@ -177,6 +194,15 @@ def read_dut(path: Path, nums: list[str]) -> list[dict]:
     return max(mine or [rows for _, rows in tables] or [[]], key=len)
 
 
+def dut_counts(rows: list[dict]) -> dict:
+    counts = {"pass": 0, "fail": 0, "other": 0}
+    for row in rows:
+        status = str(row.get("status") or "").strip().lower()
+        key = "pass" if status in ("pass", "passed") else "fail" if status in ("fail", "failed") else "other"
+        counts[key] += 1
+    return counts
+
+
 def dut_file(folder: Path) -> Path | None:
     d = folder / "02 DUT equipment list"
     if not d.is_dir():
@@ -190,13 +216,176 @@ def step(name, status, text, msg="", path=None, items=None):
     return {"name": name, "status": status, "text": text, "msg": msg, "path": str(path) if path else "", "items": items or []}
 
 
+# controlled forms: the job's copy must not be older than the revision in force (Global template history) when the job started
+FORMS = {"CK-001": "01 CK-001 版本", "FM-002": "02 FM-002 版本", "FM-003": "02 FM-003 版本"}
+
+
+def rev_text(v) -> str:
+    """8 / 8.0 / '8.0' -> '8.0'"""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return f"{v:.1f}" if float(v).is_integer() else str(v)
+    return L.clean(v)
+
+
+def rev_key(rev: str) -> tuple:
+    """'8.0' and '8' compare equal; '10.0' > '9.0'."""
+    t = [int(x) for x in re.findall(r"\d+", rev)]
+    while len(t) > 1 and t[-1] == 0:
+        t.pop()
+    return tuple(t)
+
+
+def history_rows(rows) -> list[tuple[date, str]]:
+    """(date, revision) rows under a 'Date | Revision | ...' header, in table order (last = newest)."""
+    out, cols = [], None
+    for r in rows:
+        cells = list(r)
+        low = [L.clean(c).lower() for c in cells]
+        if cols is None:
+            if "date" in low and "revision" in low:
+                cols = (low.index("date"), low.index("revision"))
+            continue
+        d, rev = (cells[i] if i < len(cells) else None for i in cols)
+        if isinstance(d, datetime):
+            d = d.date()
+        elif not isinstance(d, date):
+            d = form_date(L.clean(d))
+        if d and rev_key(rev_text(rev)):
+            out.append((d, rev_text(rev)))
+    return out
+
+
+def form_date(text: str) -> date | None:
+    """Revision table dates are US style: '05/06/2025'."""
+    for fmt in ("%m/%d/%Y", "%Y-%m-%d", "%m/%d/%y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def docx_tables(path: Path) -> list[list[list[str]]]:
+    import html
+    import zipfile
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "doc.docx"
+        copy_open_file(path, tmp)
+        with zipfile.ZipFile(tmp) as z:
+            xml = z.read("word/document.xml").decode("utf-8")
+    text = lambda frag: html.unescape("".join(re.findall(r"<w:t(?:\s[^>]*)?>([^<]*)</w:t>", frag))).strip()  # noqa: E731
+    return [[[text(c) for c in re.findall(r"<w:tc>.*?</w:tc>", tr, re.S)] for tr in re.findall(r"<w:tr[ >].*?</w:tr>", tbl, re.S)]
+            for tbl in re.findall(r"<w:tbl>.*?</w:tbl>", xml, re.S)]
+
+
+def revisions(path: Path) -> list[tuple[date, str]]:
+    """Document revision history of a CK/FM form (.docx table or the 'Revision History' sheet); [] when absent."""
+    suffix, hist = path.suffix.lower(), []
+    if suffix == ".docx":
+        hist = next((h for h in map(history_rows, docx_tables(path)) if h), [])
+    elif suffix in (".xlsx", ".xlsm"):
+        import openpyxl
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / ("form" + suffix)
+            copy_open_file(path, tmp)
+            wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
+            try:
+                ws = next((w for w in wb.worksheets if w.title.strip().lower() == "revision history"), None)
+                hist = history_rows(ws.iter_rows(values_only=True)) if ws else []
+            finally:
+                wb.close()
+    if hist:
+        return hist
+    m = re.search(r"Rev\.?\s*(\d+(?:\.\d+)?)", path.stem, re.I)  # old forms: 'CL-0010 ... Rev 2.0.doc'
+    return [(date.min, m.group(1))] if m else []
+
+
+def load_templates(root: Path) -> dict[str, list[tuple[date, str]]]:
+    """Global template revision history per form code; [] when the template is missing or unreadable."""
+    out = {}
+    for code in FORMS:
+        f = next((p for p in sorted(root.glob(f"{code}*")) if p.suffix.lower() in (".docx", ".xlsx", ".xlsm")), None)
+        try:
+            out[code] = revisions(f) if f else []
+        except Exception as e:  # noqa: BLE001
+            print(f"cannot read template {f}: {e}", file=sys.stderr)
+            out[code] = []
+    return out
+
+
+def form_files(folder: Path, code: str) -> list[Path]:
+    if code == "CK-001":
+        d = subdir(folder, "01", "01 Shipped equipment")
+        hit = lambda n: re.search(r"CK-001|check\s*list", n, re.I) and n.lower().endswith((".docx", ".doc"))  # noqa: E731
+    else:
+        d = folder / "02 DUT equipment list"
+        if code == "FM-002":
+            f = dut_file(folder)
+            return [f] if f else []
+        hit = lambda n: re.search(r"FM-003|fail", n, re.I) and n.lower().endswith((".xlsx", ".xlsm"))  # noqa: E731
+    if not d.is_dir():
+        return []
+    return sorted(Path(dp) / n for dp, _, fs in os.walk(d) for n in fs if not n.startswith("~$") and hit(n))
+
+
+def file_rev(f: Path, cache: dict) -> str:
+    """Newest revision in the file's own history table ('' when none), cached by size + mtime."""
+    st = f.stat()
+    key, fp = f"rev|{f}", f"v2:{st.st_size}:{st.st_mtime_ns}"
+    if cache.get(key, {}).get("fp") != fp:
+        h = revisions(f)
+        cache[key] = {"fp": fp, "rev": h[-1][1] if h else ""}
+    return cache[key]["rev"]
+
+
+def form_step(code: str, files: list[Path], history: list[tuple[date, str]], start: date,
+              cache: dict, miss: str, where: Path) -> dict:
+    """Template revision check: only a revision older than the one in force on the job's start date is a problem."""
+    name = FORMS[code]
+    if not history:
+        return step(name, "warn", "无模板", f"Global 里读不到 {code} 模板的修订记录")
+    if not files:
+        if code == "FM-003":
+            return step(name, "ok", "无", "没有 Failure Report，不需要检查", where)
+        return step(name, miss, "缺文件", f"{where.name} 里没有 {code} 文件", where)
+    due_on, due = ([h for h in history if h[0] <= start] or history[:1])[-1]
+    latest = history[-1][1]
+    bad, revs = [], []
+    for f in files:
+        try:
+            rev = file_rev(f, cache)
+        except Exception as e:  # noqa: BLE001 - unreadable form is a finding, not a crash
+            bad.append(f"{f.name}：打不开（{e}）")
+            continue
+        if not rev:
+            bad.append(f"{f.name}：没有找到 Revision History 版本号")
+        elif rev_key(rev) < rev_key(due):
+            bad.append(f"{f.name}：用的是 Rev {rev}，任务开始时（{start}）应使用 Rev {due}（{due_on} 生效）")
+        revs.append(rev)
+    shown = min((r for r in revs if r), key=rev_key, default="?")
+    if bad:
+        items = [{"sn": "", "model": "", "why": b} for b in bad] if len(bad) > 1 else []
+        return step(name, "warn", f"Rev {shown}", bad[0] if len(bad) == 1 else f"{len(bad)} 个 {code} 文件版本有问题",
+                    files[0].parent, items)
+    note = f"（Global 现为 Rev {latest}，是任务开始后才更新的）" if rev_key(latest) > rev_key(shown) else ""
+    return step(name, "ok", f"Rev {shown}", ", ".join(f.name for f in files) + note, files[0].parent)
+
+
 def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planned: dict,
-              server_root: Path, today: date, grace: int, ni: "NiSite") -> dict:
-    """Missing items only count as problems from <end date + grace days>; before that the job is 准备中 (wait)."""
+              server_root: Path, today: date, grace: int, ni: "NiSite", forms: dict | None = None, sync=None) -> dict:
+    """Missing items only count as problems from <end date + grace days>; before that the job is 准备中 (wait).
+    sync(folder, archive folder or None, job ended, oss) -> (archive folder or None, archive_sync result or None)."""
     end = next((job.get(k) for k in ("end", "done_date", "start") if job.get(k)), None)
     ready_on = date.fromisoformat(end[:10]) + timedelta(days=grace) if end else None
     ready = ready_on is not None and today >= ready_on
     miss = "fail" if ready else "wait"
+    started = next((job.get(k) for k in ("start", "end", "done_date") if job.get(k)), None)
+    started = date.fromisoformat(started[:10]) if started else today
+
+    def form(code, where):
+        if forms is not None:
+            steps.append(form_step(code, form_files(folder, code), forms.get(code, []), started, cache,
+                                   "warn" if ready else "wait", where))
     base = {"ready_on": ready_on.isoformat() if ready_on else None, "path": str(server_root)}
     planned = sum(v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
     nums = oss_numbers(job.get("oss", ""))
@@ -212,6 +401,7 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
     steps.append(step("服务器文件夹", "ok", "已建", folder.name, folder))
     planned = folder_planned.get(folder, planned)
     steps.append(content_step(folder, "01", miss))
+    form("CK-001", subdir(folder, "01", "01 Shipped equipment"))
 
     dut_dir = folder / "02 DUT equipment list"
     f = dut_file(folder)
@@ -220,7 +410,7 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         steps.append(step("02 DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report", dut_dir))
     else:
         st = f.stat()
-        key, fp = f"{f}|{','.join(nums)}", f"v3:{st.st_size}:{st.st_mtime_ns}"  # bump v<n> when the parser changes
+        key, fp = f"{f}|{','.join(nums)}", f"v4:{st.st_size}:{st.st_mtime_ns}"  # bump v<n> when the parser changes
         if cache.get(key, {}).get("fp") == fp:
             rows = cache[key]["rows"]
         else:
@@ -228,7 +418,8 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
                 rows = read_dut(f, nums)
             except Exception as e:  # unreadable workbook is a finding, not a crash
                 steps.append(step("02 DUT 清单", "fail", "打不开", f"{f.name}: {e}", dut_dir))
-                return {**base, "steps": steps, "planned": planned, "folder": folder.name}
+                return {**base, "steps": steps, "planned": planned, "folder": folder.name,
+                        "dut_counts": dut_counts(rows) if rows else None}
             cache[key] = {"fp": fp, "rows": rows}
         fails = sum("fail" in r["status"].lower() for r in rows)
         txt = f"{len(rows)} · {fails} fail" if fails else f"{len(rows)} 台"
@@ -239,6 +430,9 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
             steps.append(step("02 DUT 清单", "ok", txt, f"{f.name}（排班计划 {planned} 台，实际以 DUT 清单为准）", dut_dir))
         else:
             steps.append(step("02 DUT 清单", "ok", txt, f.name, dut_dir))
+    if f is not None:
+        form("FM-002", dut_dir)
+    form("FM-003", dut_dir)
     steps += [content_step(folder, "03", miss), content_step(folder, "04", miss)]
 
     cert_dir = folder / "05 Cal cert"
@@ -265,24 +459,57 @@ def check_job(job: dict, server: dict, archive: dict, cache: dict, folder_planne
         steps.append(step("05 证书", "ok" if certs else miss, f"{len(certs)} 个文件", "" if certs else "05 Cal cert 为空", cert_dir))
     steps.append(content_step(folder, "06", miss))
 
+    end_day = date.fromisoformat(end[:10]) if end else None
     arch = next((archive[n] for n in nums if n in archive), None)
-    if arch is None:
-        steps.append(step("SharePoint 归档", "warn" if ready else "wait", "未归档",
-                          "Records Management 里还没有这个 OSS 文件夹", archive.get("_root")))
-    else:
-        a_names = {n.upper() for n in files_under(arch / "05 Cal cert")}
-        # only PDF certificates must be archived; raw data (.csv) and drafts (.doc) are optional
-        gap = [n for n in cert_files if n.upper() not in a_names and n.lower().endswith(".pdf")]
-        other = sum(n.upper() not in a_names and not n.lower().endswith(".pdf") for n in cert_files)
-        if gap:
-            steps.append(step("SharePoint 归档", "fail" if ready else "wait", f"差 {len(gap)}",
-                              f"SharePoint 比服务器少 {len(gap)} 个 PDF 证书", arch / "05 Cal cert",
-                              [{"sn": "", "model": "", "why": n} for n in sorted(gap)]))
-        else:
-            steps.append(step("SharePoint 归档", "ok", "一致", arch.parent.name
-                              + (f"（另有 {other} 个非 PDF 文件未归档，不要求）" if other else ""), arch))
-    steps.append(ni_step(cert_files, ni, miss, [r["sn"] for r in rows if "fail" in r["status"].lower()]))
+    res = None
+    if sync is not None:
+        arch, res = sync(folder, arch, end_day is not None and end_day < today, f"OSS-{nums[0]}")
+    steps.append(archive_step(folder, arch, res, steps, ready, miss, forms, started, cache, archive.get("_root")))
+    dut_dates = {r["sn"].upper(): date.fromisoformat(r["cal"]) for r in rows if r.get("cal")}
+    steps.append(ni_step(cert_files, ni, miss, [r["sn"] for r in rows if "fail" in r["status"].lower()], dut_dates))
     return {**base, "steps": steps, "planned": planned, "folder": folder.name}
+
+
+def archive_checks(arch: Path, miss: str, forms: dict | None, started: date, cache: dict) -> list[dict]:
+    """The folder checks run again on the SharePoint copy."""
+    out = [content_step(arch, p, miss) for p in ("01", "03", "04", "06")]
+    if dut_file(arch) is None:
+        out.append(step("02 DUT 清单", miss, "缺", "02 DUT equipment list 里没有 Daily Report"))
+    if forms is not None:
+        out += [form_step(code, form_files(arch, code), forms.get(code, []), started, cache, miss, arch)
+                for code in FORMS]
+    return out
+
+
+def archive_step(folder: Path, arch: Path | None, res: dict | None, server_steps: list[dict], ready: bool, miss: str,
+                 forms: dict | None, started: date, cache: dict, root: Path | None) -> dict:
+    """SharePoint archive = an identical copy of the server folder, and the same checks pass on it."""
+    name = "SharePoint 归档"
+    if arch is None:
+        return step(name, "warn" if ready else "wait", "未归档",
+                    "Records Management 里还没有这个 OSS 文件夹" + ("" if ready else "，任务结束后自动建档并同步"), root)
+    if res is None:
+        res = {**archive_sync.plan(folder, arch), "done": [], "errors": [], "dry": True}
+    items = [{"sn": "", "model": "", "why": f"本次已同步（{'覆盖' if why == 'changed' else '新增'}）：{rel}"}
+             for rel, why in res["done"]]
+    left = [(rel, f"复制失败：{err}") for rel, err in res["errors"]]
+    if res["dry"]:
+        left += [(rel, "SharePoint 上的文件和服务器不一样" if why == "changed" else "SharePoint 上缺这个文件")
+                 for rel, why in res["copy"]]
+    items += [{"sn": "", "model": "", "why": f"{why}：{rel}"} for rel, why in left]
+    items += [{"sn": "", "model": "", "why": f"只在 SharePoint 上（服务器没有，未删除）：{rel}"} for rel in res["extra"]]
+    server_ok = {s["name"] for s in server_steps if s["status"] == "ok"}
+    differ = [s for s in archive_checks(arch, miss, forms, started, cache) if s["name"] in server_ok and s["status"] != "ok"]
+    items += [{"sn": "", "model": "", "why": f"SharePoint 上的 {s['name']}：{s['msg'] or s['text']}"} for s in differ]
+    synced = f"本次同步 {len(res['done'])} 个文件" if res["done"] else ""
+    if left or differ:
+        msg = "，".join(filter(None, [synced, f"SharePoint 和服务器还有 {len(left)} 个文件不一致" if left else "",
+                                      f"SharePoint 上 {len(differ)} 项检查没通过" if differ else ""]))
+        return step(name, "fail" if ready else "wait", f"差 {len(left) or len(differ)}", msg, arch, items)
+    if res["extra"]:
+        msg = "，".join(filter(None, [synced, f"SharePoint 上多出 {len(res['extra'])} 个服务器没有的文件"]))
+        return step(name, "warn", "多文件", msg, arch, items)
+    return step(name, "ok", "一致", "，".join(filter(None, [arch.parent.name, synced])), arch, items)
 
 
 NI_URL = "https://sine.ni.com/apps/utf8/nical.main"
@@ -297,10 +524,20 @@ NI_JS = """async (sns) => Promise.all(sns.map(async sn => {
 }))"""
 
 
-def cert_sn_dates(names: list[str]) -> dict[str, date]:
-    """SN -> newest certificate date, from NI-format certificate PDF names."""
+# MP300 certificates (e.g. Infineon Wuxi): 'MP3.22.45.1008 - S24821956A_Certificate.pdf', no date in the name
+MP300_RE = re.compile(r"^([0-9A-Z]+(?:\.[0-9A-Z]+)+)\s*-\s*[^_\s]+_Certificate.*\.pdf$", re.I)
+NO_DATE = date.min  # MP300 cert whose SN has no Cal Date in the DUT list: only check the SN is on the site
+
+
+def cert_sn_dates(names: list[str], dut_dates: dict[str, date] | None = None) -> dict[str, date]:
+    """SN -> newest certificate date, from NI-format PDF names or MP300 PDF names + the DUT list's Cal Date."""
     out = {}
     for n in names:
+        mp = MP300_RE.match(n)
+        if mp:
+            sn = mp.group(1).upper()
+            out[sn] = max(out.get(sn, NO_DATE), (dut_dates or {}).get(sn, NO_DATE))
+            continue
         m = n.lower().endswith(".pdf") and CERT_RE.search(n)
         if not m:
             continue
@@ -382,7 +619,10 @@ class NiSite:
     @staticmethod
     def matches(hit: dict, cert: date) -> bool:
         # same day (±1 for the US-side date) or a newer calibration already on the site
-        return bool(hit.get("date")) and date.fromisoformat(hit["date"]) >= cert - timedelta(days=1)
+        if not hit.get("date"):
+            return False
+        site_date = date.fromisoformat(hit["date"])
+        return cert == NO_DATE or site_date >= cert - timedelta(days=1)
 
     def close(self):
         try:
@@ -395,8 +635,9 @@ class NiSite:
         self._pw = self._ctx = self._page = None
 
 
-def ni_step(cert_files: list[str], ni: NiSite, miss: str, fail_sns: list[str]) -> dict:
-    want = cert_sn_dates(cert_files)
+def ni_step(cert_files: list[str], ni: NiSite, miss: str, fail_sns: list[str],
+            dut_dates: dict[str, date] | None = None) -> dict:
+    want = cert_sn_dates(cert_files, dut_dates)
     # boards that failed calibration get no certificate upload, even if a (fail) report sits in 05 Cal cert
     skipped = [sn for sn in want if any(has_sn(f, [f"_{sn}_"]) for f in fail_sns)]
     for sn in skipped:
@@ -405,7 +646,7 @@ def ni_step(cert_files: list[str], ni: NiSite, miss: str, fail_sns: list[str]) -
     if not want and skipped:
         return step("NI 网站", "ok", "无需上传", fnote.strip("（）"), NI_URL)
     if not want:
-        return step("NI 网站", "ok", "不适用", "05 Cal cert 里没有 NI 格式的证书（客户名_SN_日期），不查网站", NI_URL)
+        return step("NI 网站", "ok", "不适用", "05 Cal cert 里没有 NI 格式（客户名_SN_日期）或 MP300 格式（SN - 编号_Certificate）的证书，不查网站", NI_URL)
     if not ni.enabled:
         return step("NI 网站", "wait", "未查", "本次运行跳过了 NI 网站核对", NI_URL)
     ni.lookup(want)
@@ -417,22 +658,28 @@ def ni_step(cert_files: list[str], ni: NiSite, miss: str, fail_sns: list[str]) -
     for sn, d in sorted(want.items()):
         h = found[sn]
         if not NiSite.matches(h, d):
-            why = (f"网站查不到这个 SN（证书日期 {d}）" if not h["date"]
+            shown = "DUT 清单没有 Cal Date" if d == NO_DATE else d
+            why = (f"网站查不到这个 SN（证书日期 {shown}）" if not h["date"]
                    else f"网站上的校准日期是 {h['date']}，证书是 {d}，新证书还没上传")
             bad.append({"sn": sn, "model": h.get("part", ""), "why": why})
     ok = len(want) - len(bad)
+    sn_only = sum(d == NO_DATE for d in want.values())
     if not bad:
-        return step("NI 网站", "ok", f"{ok}/{len(want)}", f"{len(want)} 张证书的 SN 和日期都和 NI 网站一致{fnote}", NI_URL)
+        msg = (f"{len(want)} 张证书已核对；其中 {sn_only} 张缺 Cal Date，仅核对 SN"
+               if sn_only else f"{len(want)} 张证书的 SN 和日期都和 NI 网站一致")
+        return step("NI 网站", "ok", f"{ok}/{len(want)}", f"{msg}{fnote}", NI_URL)
+    limited = f"（{sn_only} 张缺 Cal Date，仅核对 SN）" if sn_only else ""
     return step("NI 网站", miss, f"{ok}/{len(want)}",
-                f"{len(bad)} 张证书在 NI 网站上没有对上（SN + 校准日期）{fnote}", NI_URL, bad)
+                f"{len(bad)} 张证书在 NI 网站上没有对上（SN + 校准日期）{limited}{fnote}", NI_URL, bad)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fy", type=int, default=current_fy(date.today()))
-    ap.add_argument("--dry", action="store_true", help="print results, do not store")
+    ap.add_argument("--dry", action="store_true", help="print results, do not store and do not copy to SharePoint")
     ap.add_argument("--grace-days", type=int, default=5, help="days after the job's end date before missing items are flagged")
     ap.add_argument("--no-ni", action="store_true", help="skip the NI website certificate lookup")
+    ap.add_argument("--no-sync", action="store_true", help="compare with SharePoint but do not copy")
     a = ap.parse_args()
     L.load_env()
     server_root = Path(os.environ.get("ONSITE_SERVER_ROOT", SERVER_ROOT))
@@ -445,6 +692,20 @@ def main() -> int:
         archive.update(index_folders(root))
         archive["_root"] = root  # newest year's archive, linked when a job is not archived yet
     cache = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}
+    forms = load_templates(Path(os.environ.get("ONSITE_TEMPLATE_DIR", TEMPLATE_DIR)))
+    roots = archive_sync.year_roots(L.onedrive_root(), ARCHIVE_GLOB)
+    copy_on = not (a.dry or a.no_sync)
+    synced = {"files": 0, "errors": 0}
+
+    def sync(folder, arch, ended, oss):
+        if arch is None:
+            arch = archive_sync.target_for(folder, roots) if ended else None
+            if arch is None:
+                return None, None
+        res = archive_sync.sync(folder, arch, oss, dry=not copy_on)
+        synced["files"] += len(res["done"])
+        synced["errors"] += len(res["errors"])
+        return arch, res
     import psycopg
     with psycopg.connect() as conn:
         with conn.cursor() as cur:
@@ -460,7 +721,7 @@ def main() -> int:
                     v for v in (job.get("boards") or {}).values() if isinstance(v, (int, float)))
         try:
             for job in sorted(jobs, key=lambda j: j.get("start") or "9999"):
-                r = check_job(job, server, archive, cache, folder_planned, server_root, date.today(), a.grace_days, ni)
+                r = check_job(job, server, archive, cache, folder_planned, server_root, date.today(), a.grace_days, ni, forms, sync)
                 same = next((x for x in results if r.get("folder") and x.get("folder") == r["folder"]), None)
                 if same:  # one folder covers several schedule rows (e.g. OSS-107269&107265): show it once
                     same["customer"] += " / " + job["customer"]
@@ -487,7 +748,7 @@ def main() -> int:
                     run.version(cur, f"onsitecheck:FY{a.fy}:{key}", r)
             except Exception as e:
                 run.error(e, key)
-        print(json.dumps(run.finish()))
+        print(json.dumps({**run.finish(), "synced": synced["files"], "sync_errors": synced["errors"]}))
     return 0
 
 

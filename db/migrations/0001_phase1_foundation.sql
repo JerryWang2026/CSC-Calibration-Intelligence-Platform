@@ -194,7 +194,8 @@ CREATE TABLE cert_document (
     UNIQUE (file_locator, content_sha256)
 );
 
--- Confirmed: the date in a file name (e.g. 100105_20241205.pdf) is the calibration date.
+-- Standard ID_YYYYMMDD certificates use the filename date; Infineon Wuxi certificates store SN in
+-- the filename and the calibration date in PDF content.
 CREATE TABLE cert_parse_record (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     cert_document_id bigint NOT NULL REFERENCES cert_document(id),

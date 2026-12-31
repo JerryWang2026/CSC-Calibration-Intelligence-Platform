@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collectlib as L  # noqa: E402
-from collect_matrix import copy_open_file  # noqa: E402
+from collectlib import copy_open_file  # noqa: E402
 
 REL = Path("00 General - TM-CSC Calibration team") / "02 onsite" / "01 CSC Cal Onsite record.xlsx"
 MARKERS = {  # marker text prefix -> section code
