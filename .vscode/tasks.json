@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "CSC: 每日刷新（全量）并打开看板",
+      "type": "shell",
+      "command": "python",
+      "args": ["main.py", "--open"],
+      "problemMatcher": []
+    },
+    {
+      "label": "CSC: 每日刷新（仅 Excel）并打开看板",
+      "type": "shell",
+      "command": "python",
+      "args": ["main.py", "--skip-fetch", "--open"],
+      "problemMatcher": []
+    }
+  ]
+}
